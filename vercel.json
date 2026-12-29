@@ -1,9 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "npm run build --workspace=@reviewrelay/shared && npm run build --workspace=@reviewrelay/api && npm run build --workspace=@reviewrelay/web",
+  "buildCommand": "npm run build --workspace=@reviewrelay/shared && npm run build --workspace=@reviewrelay/web",
   "outputDirectory": "apps/web/dist",
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index" },
+    { "source": "/api/:path*", "destination": "https://reviewrelay-api-wr0p.onrender.com/api/:path*" },
     { "source": "/((?!api(?:/|$)).*)", "destination": "/index.html" }
   ],
   "headers": [

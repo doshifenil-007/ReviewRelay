@@ -337,7 +337,7 @@ export const config = {
   isStrictEnv,
   isVercel,
   isCookieSecure: isStrictEnv || isHttpsOrigin,
-  host: process.env.HOST || '127.0.0.1',
+  host: process.env.HOST || (process.env.RENDER ? '0.0.0.0' : '127.0.0.1'),
   port: parsePositiveInt(process.env.PORT, 4000, 'PORT'),
   corsOrigin,
   trustProxyHops,
