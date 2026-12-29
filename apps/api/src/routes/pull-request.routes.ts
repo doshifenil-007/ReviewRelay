@@ -13,6 +13,10 @@ router.get(
   requireOrgRole([OrgRole.OWNER, OrgRole.MEMBER]),
   PullRequestController.listOrganizationPrs
 );
-router.get('/:id', PullRequestController.getPrDetails);
+router.get(
+  '/:id',
+  requireOrgRole([OrgRole.OWNER, OrgRole.MEMBER]),
+  PullRequestController.getPrDetails
+);
 
 export const pullRequestRouter = router;

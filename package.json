@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "description": "Engineering intelligence platform for GitHub pull request review workflows",
+  "engines": {
+    "node": ">=20.0.0 <25.0.0"
+  },
   "workspaces": [
     "packages/*",
     "apps/*"

@@ -7,7 +7,11 @@ export interface IRepositoryDocument extends Document {
   fullName: string;
   owner: string;
   webhookConfigured: boolean;
-  webhookSecret: string;
+  // Encrypted per-repository webhook secret (AES-256-GCM via HKDF-derived subkey).
+  webhookSecretEncrypted?: string;
+  webhookSecretIv?: string;
+  webhookSecretAuthTag?: string;
+  lastSyncedAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -20,7 +24,10 @@ const RepositorySchema = new Schema<IRepositoryDocument>(
     fullName: { type: String, required: true, trim: true },
     owner: { type: String, required: true, trim: true },
     webhookConfigured: { type: Boolean, default: false },
-    webhookSecret: { type: String, required: true },
+    webhookSecretEncrypted: { type: String, select: false },
+    webhookSecretIv: { type: String, select: false },
+    webhookSecretAuthTag: { type: String, select: false },
+    lastSyncedAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

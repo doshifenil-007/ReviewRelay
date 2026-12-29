@@ -2,11 +2,12 @@ FROM node:20-alpine AS builder
 
 WORKDIR /app
 
-COPY package*.json ./
-COPY packages/shared/package*.json ./packages/shared/
-COPY apps/web/package*.json ./apps/web/
+COPY package.json package-lock.json ./
+COPY packages/shared/package.json ./packages/shared/
+COPY apps/api/package.json ./apps/api/
+COPY apps/web/package.json ./apps/web/
 
-RUN npm install
+RUN npm ci
 
 COPY packages/shared ./packages/shared
 COPY apps/web ./apps/web

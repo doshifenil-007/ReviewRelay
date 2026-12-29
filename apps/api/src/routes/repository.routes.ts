@@ -18,6 +18,16 @@ router.get(
   requireOrgRole([OrgRole.OWNER, OrgRole.MEMBER]),
   RepositoryController.getRepository
 );
+router.post(
+  '/:repositoryId/sync',
+  requireOrgRole([OrgRole.OWNER]),
+  RepositoryController.syncGitHubRepositories
+);
+router.post(
+  '/:repositoryId/rotate-secret',
+  requireOrgRole([OrgRole.OWNER]),
+  RepositoryController.rotateWebhookSecret
+);
 router.delete('/:repositoryId', requireOrgRole([OrgRole.OWNER]), RepositoryController.disconnectRepository);
 router.get(
   '/:repositoryId/pull-requests',

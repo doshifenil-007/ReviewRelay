@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { NavLink, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { safeAvatarUrl } from '../lib/urls';
 import {
   Sun,
   Moon,
@@ -120,10 +121,11 @@ export const Header: React.FC = () => {
             {user ? (
               <div className="flex items-center gap-3 pl-2 border-l border-border-light dark:border-border-dark">
                 <div className="flex items-center gap-2">
-                  {user.avatarUrl ? (
+                  {safeAvatarUrl(user.avatarUrl) ? (
                     <img
-                      src={user.avatarUrl}
+                      src={safeAvatarUrl(user.avatarUrl)}
                       alt={user.githubUsername}
+                      referrerPolicy="no-referrer"
                       className="w-6 h-6 rounded-full border border-border-light dark:border-border-dark"
                     />
                   ) : (

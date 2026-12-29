@@ -1,47 +1,48 @@
 import { Request, Response, NextFunction } from 'express';
+import { Types } from 'mongoose';
+import { PRState, DateRangeQuerySchema } from '@reviewrelay/shared';
 import { PullRequest } from '../models/PullRequest';
 import { Repository } from '../models/Repository';
 import { Organization } from '../models/Organization';
 import { MetricsService } from '../services/metrics.service';
-import { PRState, DateRangeQuerySchema } from '@reviewrelay/shared';
-import { Types } from 'mongoose';
+
+async function resolveTenantRepoIds(req: Request): Promise<Types.ObjectId[]> {
+  if (req.repository) {
+    return [req.repository._id];
+  }
+  const repos = await Repository.find({ organizationId: new Types.ObjectId(req.organizationId) });
+  return repos.map((r) => r._id);
+}
+
+function resolveDateRange(query: ReturnType<typeof DateRangeQuerySchema.parse>) {
+  const endDate = query.endDate ? new Date(query.endDate) : new Date();
+  const sinceDate = query.startDate
+    ? new Date(query.startDate)
+    : new Date(endDate.getTime() - query.days * 24 * 60 * 60 * 1000);
+  return { sinceDate, endDate, days: query.days };
+}
 
 export class AnalyticsController {
-  /**
-   * Main dashboard analytics overview (KPIs + Health + Time series)
-   */
   public static async getOverview(
     req: Request,
     res: Response,
     next: NextFunction
   ): Promise<void> {
     try {
-      const organizationId = req.query.organizationId?.toString() || req.organizationId;
-      if (!organizationId) {
-        res.status(400).json({ error: 'organizationId is required' });
-        return;
-      }
-
-      const org = await Organization.findById(organizationId);
+      const org = await Organization.findById(req.organizationId);
       if (!org) {
         res.status(404).json({ error: 'Organization not found' });
         return;
       }
 
-      const days = parseInt(req.query.days?.toString() || '30', 10);
-      const sinceDate = new Date();
-      sinceDate.setDate(sinceDate.getDate() - days);
+      const query = DateRangeQuerySchema.parse(req.query);
+      const { sinceDate, endDate, days } = resolveDateRange(query);
+      const repoIds = await resolveTenantRepoIds(req);
 
-      // Fetch repos for this org
-      const repos = await Repository.find({ organizationId: org._id });
-      const repoIds = repos.map((r) => r._id);
-
-      // Fetch all PRs relevant to this org
       const allPrs = await PullRequest.find({
         repositoryId: { $in: repoIds },
       }).lean();
 
-      // Open PRs
       const openPrs = allPrs.filter((pr) => pr.state === PRState.OPEN);
       const stalePrs = openPrs.filter((pr) =>
         MetricsService.calculateIsStale({
@@ -53,10 +54,11 @@ export class AnalyticsController {
         })
       );
 
-      // PRs reviewed in selected period
-      const reviewedPrsInPeriod = allPrs.filter(
-        (pr) => pr.firstReviewAt && new Date(pr.firstReviewAt) >= sinceDate
-      );
+      const reviewedPrsInPeriod = allPrs.filter((pr) => {
+        if (!pr.firstReviewAt) return false;
+        const t = new Date(pr.firstReviewAt);
+        return t >= sinceDate && t <= endDate;
+      });
 
       const reviewTimesHours = reviewedPrsInPeriod
         .filter((pr) => pr.timeToFirstReviewMinutes != null)
@@ -64,7 +66,6 @@ export class AnalyticsController {
 
       const aggregates = MetricsService.calculateSpeedAggregates(reviewTimesHours);
 
-      // PR Health Breakdown
       const mergedPrs = allPrs.filter((pr) => pr.state === PRState.MERGED);
       const closedPrs = allPrs.filter((pr) => pr.state === PRState.CLOSED);
 
@@ -87,15 +88,14 @@ export class AnalyticsController {
         closedPrs: closedPrs.length,
       };
 
-      // Generate daily time series for charts
       const timeSeriesMap = new Map<
         string,
         { date: string; openedCount: number; mergedCount: number; reviewTimes: number[] }
       >();
 
       for (let i = days - 1; i >= 0; i--) {
-        const d = new Date();
-        d.setDate(d.getDate() - i);
+        const d = new Date(endDate);
+        d.setUTCDate(d.getUTCDate() - i);
         const dateKey = d.toISOString().split('T')[0];
         timeSeriesMap.set(dateKey, {
           date: dateKey,
@@ -105,44 +105,36 @@ export class AnalyticsController {
         });
       }
 
-      allPrs.forEach((pr) => {
+      for (const pr of allPrs) {
         const openKey = new Date(pr.openedAt).toISOString().split('T')[0];
         if (timeSeriesMap.has(openKey)) {
-          timeSeriesMap.get(openKey)!.openedCount++;
+          timeSeriesMap.get(openKey)!.openedCount += 1;
         }
-
         if (pr.mergedAt) {
           const mergeKey = new Date(pr.mergedAt).toISOString().split('T')[0];
           if (timeSeriesMap.has(mergeKey)) {
-            timeSeriesMap.get(mergeKey)!.mergedCount++;
+            timeSeriesMap.get(mergeKey)!.mergedCount += 1;
           }
         }
-
         if (pr.firstReviewAt && pr.timeToFirstReviewMinutes != null) {
           const reviewKey = new Date(pr.firstReviewAt).toISOString().split('T')[0];
           if (timeSeriesMap.has(reviewKey)) {
             timeSeriesMap.get(reviewKey)!.reviewTimes.push(pr.timeToFirstReviewMinutes / 60);
           }
         }
-      });
+      }
 
-      const timeSeries = Array.from(timeSeriesMap.values()).map((item) => {
-        const avg =
+      const timeSeries = Array.from(timeSeriesMap.values()).map((item) => ({
+        date: item.date,
+        openedCount: item.openedCount,
+        mergedCount: item.mergedCount,
+        avgFirstReviewHours:
           item.reviewTimes.length > 0
             ? Number(
-                (
-                  item.reviewTimes.reduce((acc, v) => acc + v, 0) / item.reviewTimes.length
-                ).toFixed(1)
+                (item.reviewTimes.reduce((acc, v) => acc + v, 0) / item.reviewTimes.length).toFixed(1)
               )
-            : 0;
-
-        return {
-          date: item.date,
-          openedCount: item.openedCount,
-          mergedCount: item.mergedCount,
-          avgFirstReviewHours: avg,
-        };
-      });
+            : 0,
+      }));
 
       res.json({
         kpis,
@@ -155,26 +147,19 @@ export class AnalyticsController {
     }
   }
 
-  /**
-   * Detailed review speed metrics (Avg, Median, P90)
-   */
   public static async getReviewSpeed(
     req: Request,
     res: Response,
     next: NextFunction
   ): Promise<void> {
     try {
-      const organizationId = req.query.organizationId?.toString() || req.organizationId;
-      const days = parseInt(req.query.days?.toString() || '30', 10);
-      const sinceDate = new Date();
-      sinceDate.setDate(sinceDate.getDate() - days);
-
-      const repos = await Repository.find({ organizationId: new Types.ObjectId(organizationId) });
-      const repoIds = repos.map((r) => r._id);
+      const query = DateRangeQuerySchema.parse(req.query);
+      const { sinceDate, endDate } = resolveDateRange(query);
+      const repoIds = await resolveTenantRepoIds(req);
 
       const prs = await PullRequest.find({
         repositoryId: { $in: repoIds },
-        firstReviewAt: { $ne: null, $gte: sinceDate },
+        firstReviewAt: { $ne: null, $gte: sinceDate, $lte: endDate },
       }).lean();
 
       const hoursList = prs
@@ -194,28 +179,20 @@ export class AnalyticsController {
     }
   }
 
-  /**
-   * Reviewer workload distribution
-   */
   public static async getReviewerWorkload(
     req: Request,
     res: Response,
     next: NextFunction
   ): Promise<void> {
     try {
-      const organizationId = req.query.organizationId?.toString() || req.organizationId;
-      const days = parseInt(req.query.days?.toString() || '30', 10);
-      const sinceDate = new Date();
-      sinceDate.setDate(sinceDate.getDate() - days);
-
-      const repos = await Repository.find({ organizationId: new Types.ObjectId(organizationId) });
-      const repoIds = repos.map((r) => r._id);
+      const query = DateRangeQuerySchema.parse(req.query);
+      const { sinceDate, endDate } = resolveDateRange(query);
+      const repoIds = await resolveTenantRepoIds(req);
 
       const allPrs = await PullRequest.find({
         repositoryId: { $in: repoIds },
       }).lean();
 
-      // Aggregate reviews by actor from PR timelines and reviewers field
       const reviewersMap = new Map<
         string,
         {
@@ -228,67 +205,66 @@ export class AnalyticsController {
         }
       >();
 
+      const getOrCreate = (username: string, avatarUrl?: string) => {
+        if (!reviewersMap.has(username)) {
+          reviewersMap.set(username, {
+            reviewer: username,
+            avatarUrl,
+            reviewsCompleted: 0,
+            pendingReviews: 0,
+            reviewTimes: [],
+            oldestPendingHours: null,
+          });
+        }
+        const record = reviewersMap.get(username)!;
+        if (!record.avatarUrl && avatarUrl) {
+          record.avatarUrl = avatarUrl;
+        }
+        return record;
+      };
+
       const now = Date.now();
 
-      allPrs.forEach((pr) => {
-        // Track completed reviews from timeline
-        if (pr.timeline) {
-          pr.timeline.forEach((event) => {
-            if (
-              (event.eventType === 'review_submitted' ||
-                event.eventType === 'approved' ||
-                event.eventType === 'changes_requested') &&
-              new Date(event.timestamp) >= sinceDate
-            ) {
-              const username = event.actor.githubUsername;
-              if (username && username !== 'unknown') {
-                if (!reviewersMap.has(username)) {
-                  reviewersMap.set(username, {
-                    reviewer: username,
-                    avatarUrl: event.actor.avatarUrl,
-                    reviewsCompleted: 0,
-                    pendingReviews: 0,
-                    reviewTimes: [],
-                    oldestPendingHours: null,
-                  });
-                }
-                const record = reviewersMap.get(username)!;
-                record.reviewsCompleted++;
-                if (pr.timeToFirstReviewMinutes) {
-                  record.reviewTimes.push(pr.timeToFirstReviewMinutes / 60);
-                }
-              }
+      for (const pr of allPrs) {
+        const prOpenedMs = new Date(pr.openedAt).getTime();
+        const reviewersWhoSubmittedOnPr = new Set<string>();
+
+        for (const event of pr.timeline || []) {
+          if (
+            event.eventType === 'review_submitted' ||
+            event.eventType === 'approved' ||
+            event.eventType === 'changes_requested'
+          ) {
+            const username = event.actor?.githubUsername;
+            if (!username || username === 'unknown') continue;
+
+            reviewersWhoSubmittedOnPr.add(username);
+
+            const eventDate = new Date(event.timestamp);
+            if (eventDate >= sinceDate && eventDate <= endDate) {
+              const record = getOrCreate(username, event.actor?.avatarUrl);
+              record.reviewsCompleted += 1;
+              const elapsedHours = Math.max(0, (eventDate.getTime() - prOpenedMs) / (1000 * 60 * 60));
+              record.reviewTimes.push(elapsedHours);
             }
-          });
+          }
         }
 
-        // Track pending reviews on OPEN PRs
+        // Only count as pending if the PR is OPEN and this assigned reviewer has NOT yet reviewed it.
         if (pr.state === PRState.OPEN && pr.reviewers && pr.reviewers.length > 0) {
-          const prOpenTime = new Date(pr.openedAt).getTime();
-          const waitingHours = Number(((now - prOpenTime) / (1000 * 60 * 60)).toFixed(1));
-
-          pr.reviewers.forEach((reviewer) => {
-            if (!reviewersMap.has(reviewer)) {
-              reviewersMap.set(reviewer, {
-                reviewer,
-                reviewsCompleted: 0,
-                pendingReviews: 0,
-                reviewTimes: [],
-                oldestPendingHours: null,
-              });
+          const waitingHours = Number(Math.max(0, (now - prOpenedMs) / (1000 * 60 * 60)).toFixed(1));
+          for (const reviewer of pr.reviewers) {
+            if (reviewersWhoSubmittedOnPr.has(reviewer)) {
+              continue;
             }
-            const record = reviewersMap.get(reviewer)!;
-            // If PR has not been reviewed yet by this reviewer
-            record.pendingReviews++;
-            if (
-              record.oldestPendingHours === null ||
-              waitingHours > record.oldestPendingHours
-            ) {
+            const record = getOrCreate(reviewer);
+            record.pendingReviews += 1;
+            if (record.oldestPendingHours === null || waitingHours > record.oldestPendingHours) {
               record.oldestPendingHours = waitingHours;
             }
-          });
+          }
         }
-      });
+      }
 
       const totalCompletedReviews = Array.from(reviewersMap.values()).reduce(
         (acc, r) => acc + r.reviewsCompleted,
@@ -296,31 +272,23 @@ export class AnalyticsController {
       );
 
       const workloadList = Array.from(reviewersMap.values())
-        .map((r) => {
-          const avgReviewTimeHours =
+        .map((r) => ({
+          reviewer: r.reviewer,
+          avatarUrl: r.avatarUrl,
+          reviewsCompleted: r.reviewsCompleted,
+          pendingReviews: r.pendingReviews,
+          avgReviewTimeHours:
             r.reviewTimes.length > 0
               ? Number(
-                  (
-                    r.reviewTimes.reduce((acc, v) => acc + v, 0) / r.reviewTimes.length
-                  ).toFixed(1)
+                  (r.reviewTimes.reduce((acc, v) => acc + v, 0) / r.reviewTimes.length).toFixed(1)
                 )
-              : 0;
-
-          const percentageOfTeamReviews =
+              : 0,
+          oldestPendingHours: r.oldestPendingHours,
+          percentageOfTeamReviews:
             totalCompletedReviews > 0
               ? Number(((r.reviewsCompleted / totalCompletedReviews) * 100).toFixed(1))
-              : 0;
-
-          return {
-            reviewer: r.reviewer,
-            avatarUrl: r.avatarUrl,
-            reviewsCompleted: r.reviewsCompleted,
-            pendingReviews: r.pendingReviews,
-            avgReviewTimeHours,
-            oldestPendingHours: r.oldestPendingHours,
-            percentageOfTeamReviews,
-          };
-        })
+              : 0,
+        }))
         .sort((a, b) => b.reviewsCompleted - a.reviewsCompleted);
 
       res.json(workloadList);

@@ -1,9 +1,4 @@
-import {
-  PRState,
-  ReviewStatus,
-  ITimelineEvent,
-  IPullRequest,
-} from '@reviewrelay/shared';
+import { PRState, ReviewStatus, ITimelineEvent } from '@reviewrelay/shared';
 import { MetricsService } from './metrics.service';
 
 export interface PrStateData {
@@ -31,10 +26,42 @@ export interface PrStateData {
   latestReviewState?: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | null;
 }
 
+function timelineEventKey(event: ITimelineEvent): string {
+  const details = event.details || {};
+  if (event.eventType === 'opened') {
+    return 'opened';
+  }
+  if (details.reviewId !== undefined && details.reviewId !== null) {
+    return `review:${details.reviewId}`;
+  }
+  if (event.eventType === 'synchronize' && details.after) {
+    return `sync:${details.after}`;
+  }
+  if (event.eventType === 'reviewer_requested' && details.requested_reviewer) {
+    return `req:${details.requested_reviewer}:${event.timestamp}`;
+  }
+  if (event.eventType === 'github_sync') {
+    return 'github_sync';
+  }
+  return `${event.eventType}:${event.actor?.githubUsername || 'unknown'}:${event.timestamp}`;
+}
+
+export function appendUniqueTimelineEvent(
+  timeline: ITimelineEvent[],
+  event: ITimelineEvent
+): ITimelineEvent[] {
+  const key = timelineEventKey(event);
+  if (timeline.some((existing) => timelineEventKey(existing) === key)) {
+    return timeline;
+  }
+  return [...timeline, event].sort(
+    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+  );
+}
+
 export class EventProcessorService {
   /**
-   * Pure state transition function.
-   * Given current PR state and a webhook event, computes the new PR state.
+   * Pure, idempotent, out-of-order-safe state transition function.
    */
   public static applyEvent(
     prState: PrStateData,
@@ -43,12 +70,13 @@ export class EventProcessorService {
     payload: any,
     staleThresholdHours: number = 48
   ): PrStateData {
-    // Clone to preserve immutability
     const state: PrStateData = {
       ...prState,
       reviewers: [...prState.reviewers],
       timeline: [...prState.timeline],
-      updatedAt: new Date(),
+      updatedAt: payload?.pull_request?.updated_at
+        ? new Date(payload.pull_request.updated_at)
+        : new Date(),
     };
 
     if (eventType === 'pull_request') {
@@ -59,10 +87,12 @@ export class EventProcessorService {
           return this.applyPullRequestReopened(state, payload, staleThresholdHours);
         case 'closed':
           return this.applyPullRequestClosed(state, payload);
+        case 'edited':
+          return this.applyPullRequestEdited(state, payload);
         case 'synchronize':
           return this.applyPullRequestSynchronize(state, payload);
         case 'converted_to_draft':
-          return this.applyPullRequestDraftChange(state, true, payload);
+          return this.applyPullRequestDraftChange(state, true, payload, staleThresholdHours);
         case 'ready_for_review':
           return this.applyPullRequestDraftChange(state, false, payload, staleThresholdHours);
         case 'review_requested':
@@ -76,7 +106,7 @@ export class EventProcessorService {
 
     if (eventType === 'pull_request_review') {
       if (action === 'submitted') {
-        return this.applyReviewSubmitted(state, payload);
+        return this.applyReviewSubmitted(state, payload, staleThresholdHours);
       }
     }
 
@@ -89,19 +119,37 @@ export class EventProcessorService {
     staleThresholdHours: number
   ): PrStateData {
     const pr = payload.pull_request;
-    const openedAt = pr?.created_at ? new Date(pr.created_at) : new Date();
+    const openedAt = pr?.created_at ? new Date(pr.created_at) : state.openedAt;
     const isDraft = Boolean(pr?.draft);
 
     state.title = pr?.title || state.title;
     state.url = pr?.html_url || state.url;
-    state.state = PRState.OPEN;
-    state.draft = isDraft;
+    if (pr?.user?.login) {
+      state.author = {
+        githubUsername: pr.user.login,
+        avatarUrl: pr.user.avatar_url,
+      };
+    }
+
     state.openedAt = openedAt;
-    state.closedAt = null;
-    state.mergedAt = null;
-    state.firstReviewAt = null;
-    state.timeToFirstReviewMinutes = null;
-    state.reviewStatus = isDraft ? ReviewStatus.HEALTHY : ReviewStatus.WAITING;
+
+    // Out-of-order safety: do NOT revert a PR that has already been closed/merged or reviewed.
+    if (state.state !== PRState.MERGED && state.state !== PRState.CLOSED) {
+      state.state = PRState.OPEN;
+      state.draft = isDraft;
+      if (!state.firstReviewAt) {
+        state.reviewStatus = isDraft ? ReviewStatus.HEALTHY : ReviewStatus.WAITING;
+      }
+    }
+
+    // If a review arrived out-of-order before 'opened', recompute TTFR accurately against true openedAt.
+    if (state.firstReviewAt) {
+      const { minutes } = MetricsService.calculateTimeToFirstReview(
+        state.openedAt,
+        state.firstReviewAt
+      );
+      state.timeToFirstReviewMinutes = minutes;
+    }
 
     state.isStale = MetricsService.calculateIsStale({
       state: state.state,
@@ -111,7 +159,7 @@ export class EventProcessorService {
       staleThresholdHours,
     });
 
-    state.timeline.push({
+    state.timeline = appendUniqueTimelineEvent(state.timeline, {
       eventType: 'opened',
       timestamp: openedAt.toISOString(),
       actor: {
@@ -124,6 +172,13 @@ export class EventProcessorService {
     return state;
   }
 
+  public static applyPullRequestEdited(state: PrStateData, payload: any): PrStateData {
+    const pr = payload.pull_request;
+    if (pr?.title) state.title = pr.title;
+    if (pr?.html_url) state.url = pr.html_url;
+    return state;
+  }
+
   public static applyPullRequestClosed(state: PrStateData, payload: any): PrStateData {
     const pr = payload.pull_request;
     const isMerged = Boolean(pr?.merged || pr?.merged_at);
@@ -133,9 +188,9 @@ export class EventProcessorService {
     state.closedAt = closedAt;
     state.mergedAt = isMerged ? (pr?.merged_at ? new Date(pr.merged_at) : closedAt) : null;
     state.reviewStatus = isMerged ? ReviewStatus.MERGED : ReviewStatus.CLOSED;
-    state.isStale = false; // Closed or merged PRs are never stale
+    state.isStale = false;
 
-    state.timeline.push({
+    state.timeline = appendUniqueTimelineEvent(state.timeline, {
       eventType: isMerged ? 'merged' : 'closed',
       timestamp: closedAt.toISOString(),
       actor: {
@@ -153,11 +208,21 @@ export class EventProcessorService {
     payload: any,
     staleThresholdHours: number
   ): PrStateData {
-    const timestamp = new Date();
+    const timestamp = payload?.pull_request?.updated_at
+      ? new Date(payload.pull_request.updated_at)
+      : new Date();
     state.state = PRState.OPEN;
     state.closedAt = null;
     state.mergedAt = null;
-    state.reviewStatus = state.firstReviewAt ? ReviewStatus.REVIEWED : ReviewStatus.WAITING;
+    state.reviewStatus = state.firstReviewAt
+      ? state.latestReviewState === 'APPROVED'
+        ? ReviewStatus.APPROVED
+        : state.latestReviewState === 'CHANGES_REQUESTED'
+        ? ReviewStatus.CHANGES_REQUESTED
+        : ReviewStatus.REVIEWED
+      : state.draft
+      ? ReviewStatus.HEALTHY
+      : ReviewStatus.WAITING;
 
     state.isStale = MetricsService.calculateIsStale({
       state: state.state,
@@ -167,7 +232,7 @@ export class EventProcessorService {
       staleThresholdHours,
     });
 
-    state.timeline.push({
+    state.timeline = appendUniqueTimelineEvent(state.timeline, {
       eventType: 'reopened',
       timestamp: timestamp.toISOString(),
       actor: {
@@ -180,8 +245,10 @@ export class EventProcessorService {
   }
 
   public static applyPullRequestSynchronize(state: PrStateData, payload: any): PrStateData {
-    const timestamp = new Date();
-    state.timeline.push({
+    const timestamp = payload?.pull_request?.updated_at
+      ? new Date(payload.pull_request.updated_at)
+      : new Date();
+    state.timeline = appendUniqueTimelineEvent(state.timeline, {
       eventType: 'synchronize',
       timestamp: timestamp.toISOString(),
       actor: {
@@ -200,12 +267,21 @@ export class EventProcessorService {
     payload: any,
     staleThresholdHours: number = 48
   ): PrStateData {
+    // Do not change status of closed/merged PRs on out-of-order draft events
+    if (state.state === PRState.CLOSED || state.state === PRState.MERGED) {
+      return state;
+    }
+
     state.draft = isDraft;
-    const timestamp = new Date();
+    const timestamp = payload?.pull_request?.updated_at
+      ? new Date(payload.pull_request.updated_at)
+      : new Date();
 
     if (isDraft) {
-      state.isStale = false; // Drafts are never stale
-      state.reviewStatus = ReviewStatus.HEALTHY;
+      state.isStale = false;
+      if (!state.firstReviewAt) {
+        state.reviewStatus = ReviewStatus.HEALTHY;
+      }
     } else {
       state.isStale = MetricsService.calculateIsStale({
         state: state.state,
@@ -214,10 +290,12 @@ export class EventProcessorService {
         firstReviewAt: state.firstReviewAt,
         staleThresholdHours,
       });
-      state.reviewStatus = state.firstReviewAt ? ReviewStatus.REVIEWED : ReviewStatus.WAITING;
+      if (!state.firstReviewAt) {
+        state.reviewStatus = ReviewStatus.WAITING;
+      }
     }
 
-    state.timeline.push({
+    state.timeline = appendUniqueTimelineEvent(state.timeline, {
       eventType: isDraft ? 'converted_to_draft' : 'ready_for_review',
       timestamp: timestamp.toISOString(),
       actor: {
@@ -235,9 +313,13 @@ export class EventProcessorService {
       state.reviewers.push(reviewer);
     }
 
-    state.timeline.push({
+    const timestamp = payload?.pull_request?.updated_at
+      ? new Date(payload.pull_request.updated_at)
+      : new Date();
+
+    state.timeline = appendUniqueTimelineEvent(state.timeline, {
       eventType: 'reviewer_requested',
-      timestamp: new Date().toISOString(),
+      timestamp: timestamp.toISOString(),
       actor: {
         githubUsername: payload.sender?.login || 'unknown',
         avatarUrl: payload.sender?.avatar_url,
@@ -256,18 +338,25 @@ export class EventProcessorService {
     return state;
   }
 
-  public static applyReviewSubmitted(state: PrStateData, payload: any): PrStateData {
+  public static applyReviewSubmitted(
+    state: PrStateData,
+    payload: any,
+    staleThresholdHours: number = 48
+  ): PrStateData {
     const review = payload.review;
     const reviewSubmittedAt = review?.submitted_at ? new Date(review.submitted_at) : new Date();
     const reviewerLogin = review?.user?.login;
-    const reviewState = (review?.state || '').toUpperCase(); // 'APPROVED', 'CHANGES_REQUESTED', 'COMMENTED'
+    const reviewState = (review?.state || '').toUpperCase();
 
     if (reviewerLogin && !state.reviewers.includes(reviewerLogin)) {
       state.reviewers.push(reviewerLogin);
     }
 
-    // Set firstReviewAt ONLY once! Do not overwrite subsequent reviews
-    if (!state.firstReviewAt) {
+    // Track earliest valid review timestamp (safe for out-of-order deliveries and redeliveries)
+    if (
+      !state.firstReviewAt ||
+      reviewSubmittedAt.getTime() < new Date(state.firstReviewAt).getTime()
+    ) {
       state.firstReviewAt = reviewSubmittedAt;
       const { minutes } = MetricsService.calculateTimeToFirstReview(
         state.openedAt,
@@ -276,24 +365,36 @@ export class EventProcessorService {
       state.timeToFirstReviewMinutes = minutes;
     }
 
-    // Once reviewed, a PR is never stale
-    state.isStale = false;
+    state.isStale = MetricsService.calculateIsStale({
+      state: state.state,
+      draft: state.draft,
+      openedAt: state.openedAt,
+      firstReviewAt: state.firstReviewAt,
+      staleThresholdHours,
+    });
 
-    // Update status based on review outcome
-    if (reviewState === 'APPROVED') {
-      state.reviewStatus = ReviewStatus.APPROVED;
-      state.latestReviewState = 'APPROVED';
-    } else if (reviewState === 'CHANGES_REQUESTED') {
-      state.reviewStatus = ReviewStatus.CHANGES_REQUESTED;
-      state.latestReviewState = 'CHANGES_REQUESTED';
-    } else {
-      if (state.reviewStatus !== ReviewStatus.APPROVED && state.reviewStatus !== ReviewStatus.CHANGES_REQUESTED) {
-        state.reviewStatus = ReviewStatus.REVIEWED;
+    // Only update disposition if the PR is still open (don't overwrite merged/closed badge)
+    if (state.state === PRState.OPEN) {
+      if (reviewState === 'APPROVED') {
+        state.reviewStatus = ReviewStatus.APPROVED;
+        state.latestReviewState = 'APPROVED';
+      } else if (reviewState === 'CHANGES_REQUESTED') {
+        state.reviewStatus = ReviewStatus.CHANGES_REQUESTED;
+        state.latestReviewState = 'CHANGES_REQUESTED';
+      } else {
+        if (
+          state.reviewStatus !== ReviewStatus.APPROVED &&
+          state.reviewStatus !== ReviewStatus.CHANGES_REQUESTED
+        ) {
+          state.reviewStatus = ReviewStatus.REVIEWED;
+        }
+        if (!state.latestReviewState) {
+          state.latestReviewState = 'COMMENTED';
+        }
       }
-      state.latestReviewState = 'COMMENTED';
     }
 
-    state.timeline.push({
+    state.timeline = appendUniqueTimelineEvent(state.timeline, {
       eventType:
         reviewState === 'APPROVED'
           ? 'approved'

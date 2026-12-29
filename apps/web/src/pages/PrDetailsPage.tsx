@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { api } from '../lib/api';
+import { safeGitHubUrl } from '../lib/urls';
 import { StatusBadge } from '../components/StatusBadge';
 import {
   ExternalLink,
@@ -19,15 +20,18 @@ export const PrDetailsPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const [pr, setPr] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     const fetchPr = async () => {
       try {
         setIsLoading(true);
+        setLoadError(null);
         const res = await api.get(`/pull-requests/${id}`);
         setPr(res.data);
-      } catch (err) {
-        console.error('Failed to load PR details:', err);
+      } catch (err: any) {
+        setPr(null);
+        setLoadError(err.response?.data?.error || 'Pull request not found');
       } finally {
         setIsLoading(false);
       }
@@ -50,7 +54,7 @@ export const PrDetailsPage: React.FC = () => {
   if (!pr) {
     return (
       <div className="text-center py-12 border border-border-light dark:border-border-dark rounded-md">
-        <h3 className="text-sm font-semibold">Pull request not found</h3>
+        <h3 className="text-sm font-semibold">{loadError || 'Pull request not found'}</h3>
         <Link to="/pull-requests" className="text-xs text-ochre-600 dark:text-ochre-400 mt-2 inline-block">
           ← Return to Pull Requests
         </Link>
@@ -132,15 +136,17 @@ export const PrDetailsPage: React.FC = () => {
           </div>
 
           <div>
-            <a
-              href={pr.url}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono rounded border border-border-light dark:border-border-dark bg-surface-light-subtle dark:bg-surface-dark hover:bg-surface-light dark:hover:bg-surface-dark-muted text-ink-light dark:text-ink-dark transition-colors"
-            >
-              <span>View on GitHub</span>
-              <ExternalLink className="w-3.5 h-3.5" />
-            </a>
+            {safeGitHubUrl(pr.url) && (
+              <a
+                href={safeGitHubUrl(pr.url)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono rounded border border-border-light dark:border-border-dark bg-surface-light-subtle dark:bg-surface-dark hover:bg-surface-light dark:hover:bg-surface-dark-muted text-ink-light dark:text-ink-dark transition-colors"
+              >
+                <span>View on GitHub</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
           </div>
         </div>
       </div>

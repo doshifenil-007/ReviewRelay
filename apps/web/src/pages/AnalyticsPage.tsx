@@ -35,6 +35,7 @@ export const AnalyticsPage: React.FC = () => {
   const [timeSeries, setTimeSeries] = useState<any[]>([]);
   const [reviewerWorkload, setReviewerWorkload] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!currentOrg) return;
@@ -42,6 +43,7 @@ export const AnalyticsPage: React.FC = () => {
     const loadAnalytics = async () => {
       try {
         setIsLoading(true);
+        setError(null);
         const [speedRes, overviewRes, workloadRes] = await Promise.all([
           api.get(`/analytics/review-speed?organizationId=${currentOrg.id}&days=${days}`),
           api.get(`/analytics/overview?organizationId=${currentOrg.id}&days=${days}`),
@@ -50,10 +52,10 @@ export const AnalyticsPage: React.FC = () => {
 
         setSpeedMetrics(speedRes.data);
         setPrHealth(overviewRes.data.prHealth);
-        setTimeSeries(overviewRes.data.timeSeries);
-        setReviewerWorkload(workloadRes.data);
-      } catch (err) {
-        console.error('Failed to load analytics:', err);
+        setTimeSeries(overviewRes.data.timeSeries || []);
+        setReviewerWorkload(workloadRes.data || []);
+      } catch (err: any) {
+        setError(err.response?.data?.error || 'Failed to load analytics');
       } finally {
         setIsLoading(false);
       }
@@ -94,6 +96,11 @@ export const AnalyticsPage: React.FC = () => {
       </div>
 
       {/* Review Speed Metrics */}
+      {error && (
+        <div className="p-3 rounded text-xs border bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-400">
+          {error}
+        </div>
+      )}
       <section className="space-y-3">
         <h2 className="text-xs font-mono font-semibold tracking-wider uppercase text-ink-light-subtle dark:text-ink-dark-subtle">
           REVIEW SPEED DISTRIBUTION (P50 / AVG / P90)

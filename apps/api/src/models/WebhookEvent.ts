@@ -5,25 +5,29 @@ export interface IWebhookEventDocument extends Document {
   deliveryId: string;
   eventType: string;
   action?: string;
-  repositoryId?: Types.ObjectId;
+  repositoryId: Types.ObjectId;
+  organizationId?: Types.ObjectId;
   githubRepositoryId?: number;
   receivedAt: Date;
-  payload: Record<string, unknown>;
-  processedAt?: Date;
+  payloadSummary: Record<string, unknown>;
+  processedAt?: Date | null;
   processingStatus: WebhookProcessingStatus;
-  errorMessage?: string;
+  attempts: number;
+  lockExpiresAt?: Date | null;
+  errorMessage?: string | null;
 }
 
 const WebhookEventSchema = new Schema<IWebhookEventDocument>(
   {
-    deliveryId: { type: String, required: true, unique: true, index: true },
+    deliveryId: { type: String, required: true, index: true },
     eventType: { type: String, required: true, index: true },
     action: { type: String },
-    repositoryId: { type: Schema.Types.ObjectId, ref: 'Repository', index: true },
+    repositoryId: { type: Schema.Types.ObjectId, ref: 'Repository', required: true, index: true },
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', index: true },
     githubRepositoryId: { type: Number, index: true },
     receivedAt: { type: Date, default: Date.now },
-    payload: { type: Schema.Types.Mixed, required: true },
-    processedAt: { type: Date },
+    payloadSummary: { type: Schema.Types.Mixed, required: true, default: {} },
+    processedAt: { type: Date, default: null },
     processingStatus: {
       type: String,
       enum: Object.values(WebhookProcessingStatus),
@@ -31,9 +35,15 @@ const WebhookEventSchema = new Schema<IWebhookEventDocument>(
       required: true,
       index: true,
     },
-    errorMessage: { type: String },
+    attempts: { type: Number, default: 1, min: 1 },
+    lockExpiresAt: { type: Date, default: null },
+    errorMessage: { type: String, default: null },
   },
   { timestamps: true }
 );
+
+// Compound unique index allows multiple workspaces monitoring the same GitHub repo
+// to record and process their own verified delivery independently and idempotently.
+WebhookEventSchema.index({ repositoryId: 1, deliveryId: 1 }, { unique: true });
 
 export const WebhookEvent = mongoose.model<IWebhookEventDocument>('WebhookEvent', WebhookEventSchema);
