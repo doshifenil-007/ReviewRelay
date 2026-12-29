@@ -3,8 +3,8 @@
   "buildCommand": "npm run build --workspace=@reviewrelay/shared && npm run build --workspace=@reviewrelay/web",
   "outputDirectory": "apps/web/dist",
   "rewrites": [
-    { "source": "/(.*)", "destination": "/index.html" }
-  ],
+  { "source": "/((?!api/|api$).*)", "destination": "/index.html" }
+],
   "headers": [
     {
       "source": "/(.*)",
