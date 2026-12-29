@@ -19,7 +19,11 @@ export function createApp(): express.Application {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader('Cache-Control', 'no-store');
+    if (config.isStrictEnv || config.isCookieSecure) {
+      res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+    }
     next();
   });
 
@@ -40,26 +44,41 @@ export function createApp(): express.Application {
     })
   );
 
-  // Liveness endpoint (process alive; does not expose infrastructure secrets)
+  // Liveness endpoint (minimal payload in hosted/strict envs to avoid leaking recon metadata)
   const livenessHandler = (_req: express.Request, res: express.Response) => {
     res.json({
       status: 'alive',
       service: 'ReviewRelay API',
-      env: config.env,
+      ...(!config.isStrictEnv && {
+        env: config.env,
+        uptime: Math.floor(process.uptime()),
+      }),
       timestamp: new Date().toISOString(),
-      uptime: Math.floor(process.uptime()),
     });
   };
   app.get('/api/health', livenessHandler);
   app.get('/api/health/live', livenessHandler);
 
-  // Readiness endpoint (checks MongoDB & Redis with redacted metadata only)
+  // Readiness endpoint (checks MongoDB & Redis; hides dbName/protocol/mode in hosted/strict envs)
   app.get('/api/health/ready', async (_req, res) => {
     const [dbOk, redisOk] = await Promise.all([pingDatabase(), redisService.ping()]);
+    const ready = dbOk && (redisOk || !config.isStrictEnv);
+
+    if (config.isStrictEnv) {
+      res.status(ready ? 200 : 503).json({
+        status: ready ? 'ready' : 'unavailable',
+        dependencies: {
+          mongodb: { ok: dbOk },
+          redis: { ok: redisOk },
+        },
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
     const dbMeta = getDatabaseMetadata();
     const redisMeta = redisService.getMetadata();
 
-    const ready = dbOk && (redisOk || !config.isStrictEnv);
     res.status(ready ? 200 : 503).json({
       status: ready ? 'ready' : 'unavailable',
       env: config.env,
