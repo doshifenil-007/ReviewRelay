@@ -7,10 +7,15 @@ services:
       - "127.0.0.1:27017:27017"
     environment:
       MONGO_INITDB_DATABASE: reviewrelay
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:?Set a private MongoDB root username in .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Set a private MongoDB root password in .env}
+      MONGO_APP_USERNAME: ${MONGO_APP_USERNAME:?Set a dedicated MongoDB app username in .env}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?Set a private MongoDB app password in .env}
     volumes:
       - mongo_data:/data/db
+      - ./docker/mongo-init.js:/docker-entrypoint-initdb.d/01-create-app-user.js:ro
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      test: ["CMD-SHELL", "mongosh --username \"$$MONGO_INITDB_ROOT_USERNAME\" --password \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval \"db.adminCommand('ping')\" --quiet"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -21,10 +26,13 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:6379:6379"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set a private Redis password in .env}
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?Set a private Redis password in .env}"]
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -36,19 +44,25 @@ services:
     container_name: reviewrelay-api
     restart: unless-stopped
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     environment:
       NODE_ENV: ${NODE_ENV:-development}
+      APP_ENV: ${APP_ENV:-development}
       PORT: 4000
-      MONGODB_URI: mongodb://mongodb:27017/reviewrelay
-      REDIS_URL: redis://redis:6379
+      HOST: 0.0.0.0
+      TRUST_PROXY_HOPS: 1
+      MONGODB_URI: mongodb://${MONGO_APP_USERNAME:?Set a dedicated MongoDB app username in .env}:${MONGO_APP_PASSWORD:?Set a private MongoDB app password in .env}@mongodb:27017/reviewrelay?authSource=reviewrelay
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set a private Redis password in .env}@redis:6379
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Set JWT_ACCESS_SECRET to a private random value of at least 32 characters}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET to a different private random value of at least 32 characters}
-      GITHUB_TOKEN_ENCRYPTION_KEY: ${GITHUB_TOKEN_ENCRYPTION_KEY:-}
+      GITHUB_TOKEN_ENCRYPTION_KEY: ${GITHUB_TOKEN_ENCRYPTION_KEY:?Set GITHUB_TOKEN_ENCRYPTION_KEY to a third unique private random value of at least 32 characters}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_ALLOWED_USER_IDS: ${GITHUB_ALLOWED_USER_IDS:-}
+      GITHUB_REQUIRE_ALLOWLIST: ${GITHUB_REQUIRE_ALLOWLIST:-true}
+      GITHUB_INCLUDE_PRIVATE_REPOS: ${GITHUB_INCLUDE_PRIVATE_REPOS:-false}
       GITHUB_CALLBACK_URL: ${GITHUB_CALLBACK_URL:-http://localhost:4000/api/auth/github/callback}
-      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:?Set GITHUB_WEBHOOK_SECRET to a private random value of at least 32 characters}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
     depends_on:
       mongodb:
@@ -63,10 +77,12 @@ services:
     container_name: reviewrelay-web
     restart: unless-stopped
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
     depends_on:
       - api
 
 volumes:
   mongo_data:
+    name: reviewrelay-private-mongo-data
   redis_data:
+    name: reviewrelay-private-redis-data
