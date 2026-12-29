@@ -3,7 +3,14 @@
   "buildCommand": "npm run build --workspace=@reviewrelay/shared && npm run build --workspace=@reviewrelay/web",
   "outputDirectory": "apps/web/dist",
   "rewrites": [
-  { "source": "/((?!api/|api$).*)", "destination": "/index.html" }
+  {
+    "source": "/api/:path*",
+    "destination": "https://reviewrelay-api-wr0p.onrender.com/api/:path*"
+  },
+  {
+    "source": "/((?!api/|api$).*)",
+    "destination": "/index.html"
+  }
 ],
   "headers": [
     {
