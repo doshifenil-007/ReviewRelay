@@ -37,6 +37,7 @@ export const OverviewPage: React.FC = () => {
   const [stalePrs, setStalePrs] = useState<any[]>([]);
   const [recentPrs, setRecentPrs] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!currentOrg) return;
@@ -44,20 +45,21 @@ export const OverviewPage: React.FC = () => {
     const loadDashboardData = async () => {
       try {
         setIsLoading(true);
+        setError(null);
         const [overviewRes, workloadRes, staleRes, prsRes] = await Promise.all([
           api.get(`/analytics/overview?organizationId=${currentOrg.id}&days=14`),
-          api.get(`/analytics/reviewer-workload?organizationId=${currentOrg.id}`),
-          api.get(`/pull-requests?organizationId=${currentOrg.id}&staleOnly=true`),
-          api.get(`/pull-requests?organizationId=${currentOrg.id}&limit=10`),
+          api.get(`/analytics/reviewer-workload?organizationId=${currentOrg.id}&days=14`),
+          api.get(`/pull-requests?organizationId=${currentOrg.id}&staleOnly=true&limit=25`),
+          api.get(`/pull-requests?organizationId=${currentOrg.id}&state=open&limit=10`),
         ]);
 
         setKpis(overviewRes.data.kpis);
-        setTimeSeries(overviewRes.data.timeSeries);
-        setWorkload(workloadRes.data.slice(0, 5));
-        setStalePrs(staleRes.data);
-        setRecentPrs(prsRes.data);
-      } catch (err) {
-        console.error('Failed to load dashboard data:', err);
+        setTimeSeries(overviewRes.data.timeSeries || []);
+        setWorkload((workloadRes.data || []).slice(0, 5));
+        setStalePrs(Array.isArray(staleRes.data) ? staleRes.data : staleRes.data?.data || []);
+        setRecentPrs(Array.isArray(prsRes.data) ? prsRes.data : prsRes.data?.data || []);
+      } catch (err: any) {
+        setError(err.response?.data?.error || 'Failed to load dashboard overview');
       } finally {
         setIsLoading(false);
       }
@@ -91,6 +93,11 @@ export const OverviewPage: React.FC = () => {
       </div>
 
       {/* Top-Level KPI Cards */}
+      {error && (
+        <div className="p-3 rounded text-xs border bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-400">
+          {error}
+        </div>
+      )}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <KpiCard
           label="OPEN PRs"

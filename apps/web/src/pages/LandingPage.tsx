@@ -1,28 +1,28 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useNavigate } from 'react-router-dom';
 import {
-  GitPullRequest,
   Clock,
   AlertTriangle,
   ArrowRight,
   ShieldCheck,
-  Zap,
   Activity,
-  Terminal,
   Sun,
   Moon,
 } from 'lucide-react';
 
 export const LandingPage: React.FC = () => {
-  const { user, loginWithGitHub, devLogin } = useAuth();
+  const { user, loginWithGitHub, authError } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
+  const [includePrivateRepos, setIncludePrivateRepos] = useState(false);
 
-  if (user) {
-    navigate('/overview');
-  }
+  useEffect(() => {
+    if (user) {
+      navigate('/overview', { replace: true });
+    }
+  }, [user, navigate]);
 
   return (
     <div className="min-h-screen bg-surface-light dark:bg-surface-dark text-ink-light dark:text-ink-dark flex flex-col justify-between selection:bg-ochre-500/20 selection:text-ochre-600">
@@ -40,14 +40,6 @@ export const LandingPage: React.FC = () => {
           >
             {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
-          {import.meta.env.DEV && (
-            <button
-              onClick={() => devLogin('lead-dev')}
-              className="text-xs px-3 py-1.5 rounded border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark-subtle hover:bg-surface-light-subtle dark:hover:bg-surface-dark-muted font-medium transition-colors"
-            >
-              Demo Workspace
-            </button>
-          )}
         </div>
       </nav>
 
@@ -69,23 +61,29 @@ export const LandingPage: React.FC = () => {
           </p>
 
           {/* Action CTAs */}
-          <div className="pt-4 flex flex-col sm:flex-row items-center justify-center gap-3">
+          <div className="pt-4 flex flex-col items-center justify-center gap-3">
             <button
-              onClick={loginWithGitHub}
+              onClick={() => loginWithGitHub({ privateRepos: includePrivateRepos })}
               className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold rounded bg-ochre-500 text-white hover:bg-ochre-600 shadow-sm transition-colors uppercase tracking-wider"
             >
               Continue with GitHub
               <ArrowRight className="w-4 h-4" />
             </button>
 
-            {import.meta.env.DEV && (
-              <button
-                onClick={() => devLogin('evaluator')}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-medium rounded border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark-subtle hover:bg-surface-light-subtle dark:hover:bg-surface-dark-muted transition-colors text-ink-light dark:text-ink-dark"
-              >
-                <Terminal className="w-3.5 h-3.5 text-ochre-500" />
-                Instant Demo Access
-              </button>
+            <label className="inline-flex items-center gap-2 text-[11px] text-ink-light-muted dark:text-ink-dark-muted cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includePrivateRepos}
+                onChange={(e) => setIncludePrivateRepos(e.target.checked)}
+                className="rounded border-border-light dark:border-border-dark accent-ochre-500"
+              />
+              <span>Request private repository access (uses GitHub OAuth <code>repo</code> scope)</span>
+            </label>
+
+            {authError && (
+              <div className="max-w-md text-xs text-red-600 dark:text-red-400 bg-red-500/10 border border-red-500/30 rounded px-3 py-2">
+                {authError}
+              </div>
             )}
           </div>
 

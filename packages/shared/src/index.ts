@@ -78,7 +78,8 @@ export interface IRepository {
   fullName: string;
   owner: string;
   webhookConfigured: boolean;
-  webhookSecret?: string;
+  hasWebhookSecret?: boolean;
+  lastSyncedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -196,13 +197,45 @@ export const UpdateOrgSettingsSchema = z.object({
   name: z.string().min(2).max(100).optional(),
 });
 
+export interface IPagination {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface IPullRequestListResponse {
+  data: IPullRequest[];
+  pagination: IPagination;
+}
+
+export interface ISyncResult {
+  repositoriesSynced: number;
+  repositoriesFailed: number;
+  pullRequestsSynced: number;
+  reviewsSynced: number;
+  errors: Array<{ fullName: string; reason: string }>;
+  rateLimitRemaining?: number | null;
+  partial: boolean;
+}
+
 export const ConnectRepositorySchema = z.object({
   organizationId: z.string().min(1),
   githubRepositoryId: z.number().int().positive(),
-  name: z.string().min(1),
-  fullName: z.string().min(1),
-  owner: z.string().min(1),
-  webhookSecret: z.string().min(8).max(128).optional(),
+  name: z.string().min(1).optional(),
+  fullName: z.string().min(1).optional(),
+  owner: z.string().min(1).optional(),
+  webhookSecret: z.string().min(16).max(128).optional(),
+});
+
+export const SyncRepositoriesSchema = z.object({
+  organizationId: z.string().min(1).optional(),
+  repositoryIds: z.array(z.string().min(1)).max(50).optional(),
+  githubRepositoryIds: z.array(z.number().int().positive()).max(50).optional(),
+});
+
+export const RotateWebhookSecretSchema = z.object({
+  webhookSecret: z.string().min(16).max(128).optional(),
 });
 
 export const DateRangeQuerySchema = z.object({
@@ -213,10 +246,12 @@ export const DateRangeQuerySchema = z.object({
 });
 
 export const PrQuerySchema = z.object({
+  organizationId: z.string().optional(),
   repositoryId: z.string().optional(),
   state: z.enum(['open', 'closed', 'merged', 'all']).optional().default('open'),
   isStale: z.enum(['true', 'false']).optional(),
+  staleOnly: z.enum(['true', 'false']).optional(),
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce.number().int().min(1).max(100).optional().default(25),
-  search: z.string().optional(),
+  search: z.string().max(100).optional(),
 });

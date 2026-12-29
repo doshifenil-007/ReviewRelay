@@ -1,127 +1,165 @@
 import { Request, Response, NextFunction } from 'express';
+import { Types } from 'mongoose';
+import { PRState, ReviewStatus, PrQuerySchema } from '@reviewrelay/shared';
 import { PullRequest } from '../models/PullRequest';
 import { Repository } from '../models/Repository';
 import { Organization } from '../models/Organization';
-import { Membership } from '../models/Membership';
 import { MetricsService } from '../services/metrics.service';
-import { PRState, ReviewStatus, PrQuerySchema } from '@reviewrelay/shared';
-import { Types } from 'mongoose';
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildStaleClause(staleThresholdHours: number) {
+  const cutoff = new Date(Date.now() - staleThresholdHours * 60 * 60 * 1000);
+  return {
+    state: PRState.OPEN,
+    draft: false,
+    firstReviewAt: null,
+    openedAt: { $lt: cutoff },
+  };
+}
 
 export class PullRequestController {
-  /**
-   * Lists pull requests for a repository with filtering and pagination
-   */
+  private static async executePrQuery(params: {
+    repoIds: Types.ObjectId[];
+    repoMap: Map<string, { id: string; name: string; fullName: string }>;
+    staleThresholdHours: number;
+    query: ReturnType<typeof PrQuerySchema.parse>;
+  }) {
+    const { repoIds, repoMap, staleThresholdHours, query } = params;
+    const andClauses: any[] = [{ repositoryId: { $in: repoIds } }];
+
+    const wantStaleOnly = query.staleOnly === 'true' || query.isStale === 'true';
+    const wantNonStaleOnly = query.isStale === 'false';
+
+    if (query.state && query.state !== 'all' && !wantStaleOnly) {
+      andClauses.push({ state: query.state });
+    }
+
+    if (wantStaleOnly) {
+      andClauses.push(buildStaleClause(staleThresholdHours));
+    } else if (wantNonStaleOnly) {
+      const staleCutoff = new Date(Date.now() - staleThresholdHours * 60 * 60 * 1000);
+      andClauses.push({
+        $or: [
+          { state: { $ne: PRState.OPEN } },
+          { draft: true },
+          { firstReviewAt: { $ne: null } },
+          { openedAt: { $gte: staleCutoff } },
+        ],
+      });
+    }
+
+    if (query.search && query.search.trim().length > 0) {
+      const safePattern = escapeRegex(query.search.trim());
+      const numericSearch = Number(query.search.trim());
+      const orClauses: any[] = [
+        { title: { $regex: safePattern, $options: 'i' } },
+        { 'author.githubUsername': { $regex: safePattern, $options: 'i' } },
+      ];
+      if (Number.isSafeInteger(numericSearch) && numericSearch > 0) {
+        orClauses.push({ number: numericSearch });
+      }
+      andClauses.push({ $or: orClauses });
+    }
+
+    const filter = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
+    const page = query.page || 1;
+    const limit = query.limit || 25;
+    const skip = (page - 1) * limit;
+
+    const [prs, total] = await Promise.all([
+      PullRequest.find(filter)
+        .sort({ updatedAt: -1, openedAt: 1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      PullRequest.countDocuments(filter),
+    ]);
+
+    const mappedPrs = prs.map((pr: any) => {
+      const repo = repoMap.get(pr.repositoryId.toString());
+      const isStale = MetricsService.calculateIsStale({
+        state: pr.state,
+        draft: pr.draft,
+        openedAt: pr.openedAt,
+        firstReviewAt: pr.firstReviewAt,
+        staleThresholdHours,
+      });
+
+      return {
+        id: pr._id.toString(),
+        githubPrId: pr.githubPrId,
+        repositoryId: pr.repositoryId.toString(),
+        repository: repo || {
+          id: pr.repositoryId.toString(),
+          name: 'repo',
+          fullName: 'org/repo',
+        },
+        number: pr.number,
+        title: pr.title,
+        url: pr.url,
+        author: pr.author,
+        state: pr.state,
+        draft: pr.draft,
+        openedAt: new Date(pr.openedAt).toISOString(),
+        updatedAt: new Date(pr.updatedAt).toISOString(),
+        firstReviewAt: pr.firstReviewAt ? new Date(pr.firstReviewAt).toISOString() : null,
+        closedAt: pr.closedAt ? new Date(pr.closedAt).toISOString() : null,
+        mergedAt: pr.mergedAt ? new Date(pr.mergedAt).toISOString() : null,
+        reviewers: pr.reviewers || [],
+        reviewStatus: isStale ? ReviewStatus.STALE : pr.reviewStatus,
+        isStale,
+        timeToFirstReviewMinutes: pr.timeToFirstReviewMinutes ?? null,
+        latestReviewState: pr.latestReviewState ?? null,
+      };
+    });
+
+    return {
+      data: mappedPrs,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+      },
+    };
+  }
+
   public static async listRepositoryPrs(
     req: Request,
     res: Response,
     next: NextFunction
   ): Promise<void> {
     try {
-      const repositoryId = req.params.repositoryId || req.params.id;
-      const query = PrQuerySchema.parse(req.query);
-
-      const repo = await Repository.findById(repositoryId);
+      const repo = req.repository;
       if (!repo) {
         res.status(404).json({ error: 'Repository not found' });
         return;
       }
 
+      const query = PrQuerySchema.parse(req.query);
       const org = await Organization.findById(repo.organizationId);
       const staleThreshold = org?.staleThresholdHours ?? 48;
 
-      const filter: any = { repositoryId: repo._id };
-
-      if (query.state && query.state !== 'all') {
-        filter.state = query.state;
-      }
-
-      if (query.isStale === 'true') {
-        filter.isStale = true;
-      } else if (query.isStale === 'false') {
-        filter.isStale = false;
-      }
-
-      if (query.search) {
-        filter.$or = [
-          { title: { $regex: query.search, $options: 'i' } },
-          { 'author.githubUsername': { $regex: query.search, $options: 'i' } },
-        ];
-      }
-
-      const page = query.page || 1;
-      const limit = query.limit || 25;
-      const skip = (page - 1) * limit;
-
-      const [prs, total] = await Promise.all([
-        PullRequest.find(filter)
-          .sort({ isStale: -1, updatedAt: -1 })
-          .skip(skip)
-          .limit(limit)
-          .lean(),
-        PullRequest.countDocuments(filter),
+      const repoMap = new Map([
+        [repo._id.toString(), { id: repo._id.toString(), name: repo.name, fullName: repo.fullName }],
       ]);
 
-      // Dynamically calculate stale status against the current clock
-      const mappedPrs = prs.map((pr: any) => {
-        const isStale = MetricsService.calculateIsStale({
-          state: pr.state,
-          draft: pr.draft,
-          openedAt: pr.openedAt,
-          firstReviewAt: pr.firstReviewAt,
-          staleThresholdHours: staleThreshold,
-        });
-
-        // Compute review status display
-        let displayStatus = pr.reviewStatus;
-        if (isStale) {
-          displayStatus = ReviewStatus.STALE;
-        }
-
-        return {
-          id: pr._id.toString(),
-          githubPrId: pr.githubPrId,
-          repositoryId: pr.repositoryId.toString(),
-          repository: {
-            id: repo._id.toString(),
-            name: repo.name,
-            fullName: repo.fullName,
-          },
-          number: pr.number,
-          title: pr.title,
-          url: pr.url,
-          author: pr.author,
-          state: pr.state,
-          draft: pr.draft,
-          openedAt: pr.openedAt.toISOString(),
-          updatedAt: pr.updatedAt.toISOString(),
-          firstReviewAt: pr.firstReviewAt ? pr.firstReviewAt.toISOString() : null,
-          closedAt: pr.closedAt ? pr.closedAt.toISOString() : null,
-          mergedAt: pr.mergedAt ? pr.mergedAt.toISOString() : null,
-          reviewers: pr.reviewers,
-          reviewStatus: displayStatus,
-          isStale,
-          timeToFirstReviewMinutes: pr.timeToFirstReviewMinutes,
-          latestReviewState: pr.latestReviewState,
-        };
+      const result = await PullRequestController.executePrQuery({
+        repoIds: [repo._id],
+        repoMap,
+        staleThresholdHours: staleThreshold,
+        query,
       });
 
-      res.json({
-        data: mappedPrs,
-        pagination: {
-          page,
-          limit,
-          total,
-          totalPages: Math.ceil(total / limit),
-        },
-      });
+      res.json(result);
     } catch (err) {
       next(err);
     }
   }
 
-  /**
-   * Retrieves single PR by ID with timeline and calculated metrics
-   */
   public static async getPrDetails(
     req: Request,
     res: Response,
@@ -134,28 +172,14 @@ export class PullRequestController {
         return;
       }
 
-      const pr = await PullRequest.findById(prId).populate('repositoryId');
-      if (!pr) {
+      const pr = await PullRequest.findById(prId);
+      if (!pr || !req.repository || pr.repositoryId.toString() !== req.repository._id.toString()) {
         res.status(404).json({ error: 'Pull request not found' });
         return;
       }
 
-      const repo: any = pr.repositoryId;
-      const userId = req.user?.id;
-      if (!userId) {
-        res.status(401).json({ error: 'Authentication required' });
-        return;
-      }
-      const membership = await Membership.findOne({
-        userId: new Types.ObjectId(userId),
-        organizationId: repo?.organizationId,
-      });
-      if (!membership) {
-        res.status(403).json({ error: 'Access denied: You are not a member of this organization' });
-        return;
-      }
-
-      const org = await Organization.findById(repo?.organizationId);
+      const repo = req.repository;
+      const org = await Organization.findById(repo.organizationId);
       const staleThreshold = org?.staleThresholdHours ?? 48;
 
       const isStale = MetricsService.calculateIsStale({
@@ -166,7 +190,6 @@ export class PullRequestController {
         staleThresholdHours: staleThreshold,
       });
 
-      // Calculate Lifetime and Waiting Time
       const now = Date.now();
       const openTime = new Date(pr.openedAt).getTime();
       const endTime = pr.mergedAt
@@ -175,10 +198,10 @@ export class PullRequestController {
         ? new Date(pr.closedAt).getTime()
         : now;
 
-      const lifetimeMinutes = Math.round((endTime - openTime) / (1000 * 60));
+      const lifetimeMinutes = Math.max(0, Math.round((endTime - openTime) / (1000 * 60)));
       const currentWaitingMinutes =
         pr.state === PRState.OPEN && !pr.firstReviewAt
-          ? Math.round((now - openTime) / (1000 * 60))
+          ? Math.max(0, Math.round((now - openTime) / (1000 * 60)))
           : 0;
 
       res.json({
@@ -201,18 +224,18 @@ export class PullRequestController {
         firstReviewAt: pr.firstReviewAt ? pr.firstReviewAt.toISOString() : null,
         closedAt: pr.closedAt ? pr.closedAt.toISOString() : null,
         mergedAt: pr.mergedAt ? pr.mergedAt.toISOString() : null,
-        reviewers: pr.reviewers,
+        reviewers: pr.reviewers || [],
         reviewStatus: isStale ? ReviewStatus.STALE : pr.reviewStatus,
         isStale,
-        timeToFirstReviewMinutes: pr.timeToFirstReviewMinutes,
-        latestReviewState: pr.latestReviewState,
+        timeToFirstReviewMinutes: pr.timeToFirstReviewMinutes ?? null,
+        latestReviewState: pr.latestReviewState ?? null,
         metrics: {
           lifetimeMinutes,
           currentWaitingMinutes,
-          timeToFirstReviewMinutes: pr.timeToFirstReviewMinutes,
+          timeToFirstReviewMinutes: pr.timeToFirstReviewMinutes ?? null,
           staleThresholdHours: staleThreshold,
         },
-        timeline: (pr.timeline || []).sort(
+        timeline: [...(pr.timeline || [])].sort(
           (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
         ),
       });
@@ -221,79 +244,42 @@ export class PullRequestController {
     }
   }
 
-  /**
-   * Top-level open/stale PRs across all connected repositories in the organization
-   */
   public static async listOrganizationPrs(
     req: Request,
     res: Response,
     next: NextFunction
   ): Promise<void> {
     try {
-      const organizationId = req.query.organizationId?.toString() || req.organizationId;
+      const organizationId = req.organizationId;
       if (!organizationId) {
         res.status(400).json({ error: 'organizationId is required' });
         return;
       }
 
+      const query = PrQuerySchema.parse(req.query);
       const org = await Organization.findById(organizationId);
       if (!org) {
         res.status(404).json({ error: 'Organization not found' });
         return;
       }
 
-      const repos = await Repository.find({ organizationId: org._id });
+      const repos = req.repository
+        ? [req.repository]
+        : await Repository.find({ organizationId: org._id });
+
       const repoIds = repos.map((r) => r._id);
-      const repoMap = new Map(repos.map((r) => [r._id.toString(), r]));
+      const repoMap = new Map(
+        repos.map((r) => [r._id.toString(), { id: r._id.toString(), name: r.name, fullName: r.fullName }])
+      );
 
-      const isStaleFilter = req.query.staleOnly === 'true';
+      const result = await PullRequestController.executePrQuery({
+        repoIds,
+        repoMap,
+        staleThresholdHours: org.staleThresholdHours ?? 48,
+        query,
+      });
 
-      const prs = await PullRequest.find({
-        repositoryId: { $in: repoIds },
-        state: PRState.OPEN,
-      })
-        .sort({ openedAt: 1 })
-        .limit(100)
-        .lean();
-
-      const evaluatedPrs = prs
-        .map((pr: any) => {
-          const repo = repoMap.get(pr.repositoryId.toString());
-          const isStale = MetricsService.calculateIsStale({
-            state: pr.state,
-            draft: pr.draft,
-            openedAt: pr.openedAt,
-            firstReviewAt: pr.firstReviewAt,
-            staleThresholdHours: org.staleThresholdHours,
-          });
-
-          return {
-            id: pr._id.toString(),
-            githubPrId: pr.githubPrId,
-            repositoryId: pr.repositoryId.toString(),
-            repository: {
-              id: repo?._id.toString(),
-              name: repo?.name || 'repo',
-              fullName: repo?.fullName || 'org/repo',
-            },
-            number: pr.number,
-            title: pr.title,
-            url: pr.url,
-            author: pr.author,
-            state: pr.state,
-            draft: pr.draft,
-            openedAt: pr.openedAt.toISOString(),
-            updatedAt: pr.updatedAt.toISOString(),
-            firstReviewAt: pr.firstReviewAt ? pr.firstReviewAt.toISOString() : null,
-            reviewers: pr.reviewers,
-            reviewStatus: isStale ? ReviewStatus.STALE : pr.reviewStatus,
-            isStale,
-            timeToFirstReviewMinutes: pr.timeToFirstReviewMinutes,
-          };
-        })
-        .filter((pr) => (!isStaleFilter ? true : pr.isStale));
-
-      res.json(evaluatedPrs);
+      res.json(result);
     } catch (err) {
       next(err);
     }

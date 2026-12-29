@@ -1,12 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
+import { safeAvatarUrl } from '../lib/urls';
 import { Users, Clock, AlertCircle, CheckCircle, BarChart2 } from 'lucide-react';
 
 export const ReviewersPage: React.FC = () => {
   const { currentOrg } = useAuth();
   const [workload, setWorkload] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const staleThresholdHours = currentOrg?.staleThresholdHours ?? 48;
 
   useEffect(() => {
     if (!currentOrg) return;
@@ -14,10 +17,11 @@ export const ReviewersPage: React.FC = () => {
     const fetchWorkload = async () => {
       try {
         setIsLoading(true);
+        setError(null);
         const res = await api.get(`/analytics/reviewer-workload?organizationId=${currentOrg.id}`);
-        setWorkload(res.data);
-      } catch (err) {
-        console.error('Failed to load reviewer workload:', err);
+        setWorkload(res.data || []);
+      } catch (err: any) {
+        setError(err.response?.data?.error || 'Failed to load reviewer workload');
       } finally {
         setIsLoading(false);
       }
@@ -50,6 +54,11 @@ export const ReviewersPage: React.FC = () => {
       </div>
 
       {/* Reviewer Workload Table */}
+      {error && (
+        <div className="p-3 rounded text-xs border bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-400">
+          {error}
+        </div>
+      )}
       {isLoading ? (
         <div className="border border-border-light dark:border-border-dark rounded-md p-6 animate-pulse space-y-4">
           <div className="h-4 bg-zinc-200 dark:bg-zinc-800 rounded w-1/4"></div>
@@ -85,10 +94,11 @@ export const ReviewersPage: React.FC = () => {
                   >
                     <td className="py-3 px-3">
                       <div className="flex items-center gap-2">
-                        {r.avatarUrl ? (
+                        {safeAvatarUrl(r.avatarUrl) ? (
                           <img
-                            src={r.avatarUrl}
+                            src={safeAvatarUrl(r.avatarUrl)}
                             alt={r.reviewer}
+                            referrerPolicy="no-referrer"
                             className="w-5 h-5 rounded-full border border-border-light dark:border-border-dark"
                           />
                         ) : (
@@ -126,7 +136,7 @@ export const ReviewersPage: React.FC = () => {
                       {r.oldestPendingHours !== null ? (
                         <span
                           className={
-                            r.oldestPendingHours > 48
+                            r.oldestPendingHours > staleThresholdHours
                               ? 'text-red-600 dark:text-red-400 font-semibold'
                               : 'text-ink-light-muted dark:text-ink-dark-muted'
                           }

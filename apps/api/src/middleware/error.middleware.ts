@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { ZodError } from 'zod';
+import mongoose from 'mongoose';
 import { config } from '../config/env';
 
 export function errorHandler(
@@ -8,7 +9,6 @@ export function errorHandler(
   res: Response,
   _next: NextFunction
 ): void {
-  // Handle Zod validation errors
   if (err instanceof ZodError) {
     res.status(400).json({
       error: 'Validation failed',
@@ -20,16 +20,22 @@ export function errorHandler(
     return;
   }
 
-  // Handle custom status errors
-  const statusCode = err.status || err.statusCode || 500;
-  const message = statusCode === 500 && config.env === 'production'
-    ? 'Internal server error'
-    : err.message || 'An unexpected error occurred';
+  if (err instanceof mongoose.Error.CastError) {
+    res.status(400).json({ error: 'Invalid identifier format' });
+    return;
+  }
 
-  console.error(`[Error] ${statusCode} - ${err.message}`, err.stack);
+  const statusCode = Number(err?.status || err?.statusCode) || 500;
+  const exposeMessage = statusCode < 500 || !config.isStrictEnv;
+  const message = exposeMessage
+    ? err?.message || 'An unexpected error occurred'
+    : 'Internal server error';
+
+  // Log only safe error summary (never full request headers/cookies/secrets)
+  console.error(`[Error] ${statusCode} - ${err?.name || 'Error'}: ${err?.message || 'unknown'}`);
 
   res.status(statusCode).json({
     error: message,
-    ...(config.env !== 'production' && { stack: err.stack }),
+    ...(config.env === 'development' && err?.stack ? { stack: err.stack } : {}),
   });
 }

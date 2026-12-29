@@ -1,11 +1,20 @@
 import { Request, Response, NextFunction } from 'express';
-import { Repository } from '../models/Repository';
-import { ConnectRepositorySchema } from '@reviewrelay/shared';
 import { Types } from 'mongoose';
-import crypto from 'crypto';
-import { config } from '../config/env';
+import {
+  ConnectRepositorySchema,
+  RotateWebhookSecretSchema,
+  SyncRepositoriesSchema,
+} from '@reviewrelay/shared';
+import { Repository } from '../models/Repository';
+import { PullRequest } from '../models/PullRequest';
+import { WebhookEvent } from '../models/WebhookEvent';
+import { getPublicWebhookBaseUrl } from '../config/env';
 import { AuthService } from '../services/auth.service';
 import { GitHubService } from '../services/github.service';
+import {
+  encryptWebhookSecret,
+  generateWebhookSecret,
+} from '../services/webhook-secret.service';
 
 export class RepositoryController {
   public static async listAccessibleGitHubRepositories(
@@ -23,7 +32,7 @@ export class RepositoryController {
       const accessToken = await AuthService.getGitHubAccessTokenForUser(userId);
       if (!accessToken) {
         res.status(409).json({
-          error: 'GitHub OAuth connection is required before syncing repositories',
+          error: 'GitHub OAuth connection is required before listing repositories',
         });
         return;
       }
@@ -35,6 +44,7 @@ export class RepositoryController {
           name: repo.name,
           fullName: repo.full_name,
           owner: repo.owner.login,
+          private: Boolean(repo.private),
         }))
       );
     } catch (err) {
@@ -42,6 +52,10 @@ export class RepositoryController {
     }
   }
 
+  /**
+   * Syncs ONLY explicitly connected repositories in this workspace (never imports
+   * all accessible private repositories automatically).
+   */
   public static async syncGitHubRepositories(
     req: Request,
     res: Response,
@@ -49,12 +63,13 @@ export class RepositoryController {
   ): Promise<void> {
     try {
       const userId = req.user?.id;
-      const organizationId = req.body?.organizationId || req.organizationId;
+      const organizationId = req.organizationId;
       if (!userId || !organizationId) {
         res.status(400).json({ error: 'organizationId is required' });
         return;
       }
 
+      const parsed = SyncRepositoriesSchema.parse(req.body || {});
       const accessToken = await AuthService.getGitHubAccessTokenForUser(userId);
       if (!accessToken) {
         res.status(409).json({
@@ -63,13 +78,26 @@ export class RepositoryController {
         return;
       }
 
-      const result = await GitHubService.syncAccessibleRepositoriesAndPullRequests({
+      const result = await GitHubService.syncConnectedRepositories({
         accessToken,
         organizationId,
+        repositoryIds: req.repository ? [req.repository._id.toString()] : parsed.repositoryIds,
+        githubRepositoryIds: parsed.githubRepositoryIds,
       });
 
-      res.json({
-        message: 'GitHub repositories and pull requests synced',
+      const statusCode =
+        result.repositoriesFailed > 0 && result.repositoriesSynced === 0
+          ? 502
+          : result.partial
+          ? 207
+          : 200;
+
+      res.status(statusCode).json({
+        message: result.partial
+          ? 'Sync completed with errors on one or more repositories'
+          : result.repositoriesSynced === 0
+          ? 'No connected repositories selected for sync'
+          : 'Connected repositories synced from GitHub',
         ...result,
       });
     } catch (err) {
@@ -83,15 +111,13 @@ export class RepositoryController {
     next: NextFunction
   ): Promise<void> {
     try {
-      const organizationId = req.query.organizationId?.toString();
-      if (!organizationId) {
-        res.status(400).json({ error: 'organizationId query parameter is required' });
-        return;
-      }
-
       const repos = await Repository.find({
-        organizationId: new Types.ObjectId(organizationId),
-      }).sort({ createdAt: -1 });
+        organizationId: new Types.ObjectId(req.organizationId),
+      })
+        .select('+webhookSecretEncrypted')
+        .sort({ createdAt: -1 });
+
+      const webhookUrl = `${getPublicWebhookBaseUrl()}/api/webhooks/github`;
 
       res.json(
         repos.map((r) => ({
@@ -102,7 +128,11 @@ export class RepositoryController {
           fullName: r.fullName,
           owner: r.owner,
           webhookConfigured: r.webhookConfigured,
+          hasWebhookSecret: Boolean(r.webhookSecretEncrypted),
+          webhookUrl,
+          lastSyncedAt: r.lastSyncedAt ? r.lastSyncedAt.toISOString() : null,
           createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
         }))
       );
     } catch (err) {
@@ -116,15 +146,34 @@ export class RepositoryController {
     next: NextFunction
   ): Promise<void> {
     try {
-      const parsed = ConnectRepositorySchema.parse(req.body);
+      const parsed = ConnectRepositorySchema.parse({
+        ...req.body,
+        organizationId: req.organizationId,
+      });
 
-      // Check if already connected in this organization
-      let existing = await Repository.findOne({
-        organizationId: new Types.ObjectId(parsed.organizationId),
-        $or: [
-          { githubRepositoryId: parsed.githubRepositoryId },
-          { fullName: parsed.fullName },
-        ],
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ error: 'Authentication required' });
+        return;
+      }
+
+      // Verify GitHub access BEFORE connecting the repository and use canonical metadata
+      const accessToken = await AuthService.getGitHubAccessTokenForUser(userId);
+      if (!accessToken) {
+        res.status(409).json({
+          error: 'GitHub OAuth connection is required before connecting a repository',
+        });
+        return;
+      }
+
+      const verifiedRepo = await GitHubService.verifyRepositoryAccess(
+        accessToken,
+        parsed.githubRepositoryId
+      );
+
+      const existing = await Repository.findOne({
+        organizationId: new Types.ObjectId(req.organizationId),
+        githubRepositoryId: verifiedRepo.id,
       });
 
       if (existing) {
@@ -132,18 +181,22 @@ export class RepositoryController {
         return;
       }
 
-      const webhookSecret = parsed.webhookSecret || crypto.randomBytes(24).toString('hex');
+      const plaintextSecret = parsed.webhookSecret?.trim() || generateWebhookSecret();
+      const encrypted = encryptWebhookSecret(plaintextSecret);
 
       const repo = await Repository.create({
-        githubRepositoryId: parsed.githubRepositoryId,
-        organizationId: new Types.ObjectId(parsed.organizationId),
-        name: parsed.name,
-        fullName: parsed.fullName,
-        owner: parsed.owner,
+        githubRepositoryId: verifiedRepo.id,
+        organizationId: new Types.ObjectId(req.organizationId),
+        name: verifiedRepo.name,
+        fullName: verifiedRepo.full_name,
+        owner: verifiedRepo.owner.login,
         webhookConfigured: false,
-        webhookSecret,
+        webhookSecretEncrypted: encrypted.encrypted,
+        webhookSecretIv: encrypted.iv,
+        webhookSecretAuthTag: encrypted.authTag,
       });
 
+      // Return plaintext secret ONLY ONCE on creation so the owner can install it in GitHub.
       res.status(201).json({
         id: repo._id.toString(),
         githubRepositoryId: repo.githubRepositoryId,
@@ -152,9 +205,44 @@ export class RepositoryController {
         fullName: repo.fullName,
         owner: repo.owner,
         webhookConfigured: repo.webhookConfigured,
-        webhookSecret: repo.webhookSecret,
-        webhookUrl: `${config.corsOrigin.replace('5173', '4000')}/api/webhooks/github`,
+        hasWebhookSecret: true,
+        webhookSecret: plaintextSecret,
+        webhookUrl: `${getPublicWebhookBaseUrl()}/api/webhooks/github`,
         createdAt: repo.createdAt,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async rotateWebhookSecret(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> {
+    try {
+      const repo = req.repository;
+      if (!repo) {
+        res.status(404).json({ error: 'Repository not found' });
+        return;
+      }
+
+      const parsed = RotateWebhookSecretSchema.parse(req.body || {});
+      const plaintextSecret = parsed.webhookSecret?.trim() || generateWebhookSecret();
+      const encrypted = encryptWebhookSecret(plaintextSecret);
+
+      repo.webhookSecretEncrypted = encrypted.encrypted;
+      repo.webhookSecretIv = encrypted.iv;
+      repo.webhookSecretAuthTag = encrypted.authTag;
+      await repo.save();
+
+      // Return newly rotated secret ONLY ONCE; never persisted in plaintext or returned on reads.
+      res.json({
+        id: repo._id.toString(),
+        fullName: repo.fullName,
+        webhookSecret: plaintextSecret,
+        webhookUrl: `${getPublicWebhookBaseUrl()}/api/webhooks/github`,
+        rotatedAt: new Date().toISOString(),
       });
     } catch (err) {
       next(err);
@@ -167,7 +255,7 @@ export class RepositoryController {
     next: NextFunction
   ): Promise<void> {
     try {
-      const repo = await Repository.findById(req.params.repositoryId);
+      const repo = req.repository;
       if (!repo) {
         res.status(404).json({ error: 'Repository not found' });
         return;
@@ -181,6 +269,8 @@ export class RepositoryController {
         fullName: repo.fullName,
         owner: repo.owner,
         webhookConfigured: repo.webhookConfigured,
+        webhookUrl: `${getPublicWebhookBaseUrl()}/api/webhooks/github`,
+        lastSyncedAt: repo.lastSyncedAt ? repo.lastSyncedAt.toISOString() : null,
         createdAt: repo.createdAt,
       });
     } catch (err) {
@@ -194,13 +284,18 @@ export class RepositoryController {
     next: NextFunction
   ): Promise<void> {
     try {
-      const repo = await Repository.findById(req.params.repositoryId);
+      const repo = req.repository;
       if (!repo) {
         res.status(404).json({ error: 'Repository not found' });
         return;
       }
 
-      await repo.deleteOne();
+      await Promise.all([
+        PullRequest.deleteMany({ repositoryId: repo._id }),
+        WebhookEvent.deleteMany({ repositoryId: repo._id }),
+        repo.deleteOne(),
+      ]);
+
       res.json({ message: 'Repository disconnected successfully' });
     } catch (err) {
       next(err);

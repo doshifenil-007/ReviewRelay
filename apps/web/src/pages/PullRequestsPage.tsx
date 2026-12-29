@@ -1,51 +1,87 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { PrTable } from '../components/PrTable';
-import { Search, Filter, RefreshCw, GitPullRequest } from 'lucide-react';
+import { Search, RefreshCw, ChevronLeft, ChevronRight } from 'lucide-react';
+
+interface Pagination {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+}
 
 export const PullRequestsPage: React.FC = () => {
   const { currentOrg } = useAuth();
   const [prs, setPrs] = useState<any[]>([]);
+  const [pagination, setPagination] = useState<Pagination>({
+    page: 1,
+    limit: 25,
+    total: 0,
+    totalPages: 0,
+  });
   const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [filterState, setFilterState] = useState<'all' | 'open' | 'stale' | 'merged' | 'closed'>('open');
+  const [searchInput, setSearchInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(1);
 
-  const fetchPrs = async () => {
+  // Debounce search query so typing doesn't spam the API
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setPage(1);
+      setSearchQuery(searchInput.trim());
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  const fetchPrs = useCallback(async () => {
     if (!currentOrg) return;
     try {
       setIsLoading(true);
-      const res = await api.get(`/pull-requests?organizationId=${currentOrg.id}&state=all`);
-      setPrs(res.data);
-    } catch (err) {
-      console.error('Failed to load pull requests:', err);
+      setError(null);
+
+      const params = new URLSearchParams({
+        organizationId: currentOrg.id,
+        page: String(page),
+        limit: '25',
+      });
+
+      if (filterState === 'stale') {
+        params.set('state', 'open');
+        params.set('staleOnly', 'true');
+      } else {
+        params.set('state', filterState);
+      }
+
+      if (searchQuery) {
+        params.set('search', searchQuery);
+      }
+
+      const res = await api.get(`/pull-requests?${params.toString()}`);
+      const list = Array.isArray(res.data) ? res.data : res.data?.data || [];
+      setPrs(list);
+      if (res.data?.pagination) {
+        setPagination(res.data.pagination);
+      } else {
+        setPagination({ page: 1, limit: 25, total: list.length, totalPages: 1 });
+      }
+    } catch (err: any) {
+      setError(err.response?.data?.error || 'Failed to load pull requests');
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [currentOrg, filterState, searchQuery, page]);
 
   useEffect(() => {
     fetchPrs();
-  }, [currentOrg]);
+  }, [fetchPrs]);
 
-  // Client-side filtering for fast interaction
-  const filteredPrs = prs.filter((pr) => {
-    if (filterState === 'open' && pr.state !== 'open') return false;
-    if (filterState === 'stale' && !pr.isStale) return false;
-    if (filterState === 'merged' && pr.state !== 'merged') return false;
-    if (filterState === 'closed' && pr.state !== 'closed') return false;
-
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      const matchTitle = pr.title?.toLowerCase().includes(q);
-      const matchAuthor = pr.author?.githubUsername?.toLowerCase().includes(q);
-      const matchNumber = pr.number?.toString().includes(q);
-      const matchRepo = pr.repository?.name?.toLowerCase().includes(q);
-      if (!matchTitle && !matchAuthor && !matchNumber && !matchRepo) return false;
-    }
-
-    return true;
-  });
+  const handleTabChange = (tab: 'all' | 'open' | 'stale' | 'merged' | 'closed') => {
+    setPage(1);
+    setFilterState(tab);
+  };
 
   return (
     <div className="space-y-6">
@@ -56,27 +92,33 @@ export const PullRequestsPage: React.FC = () => {
             Pull Requests
           </h1>
           <p className="text-xs text-ink-light-muted dark:text-ink-dark-muted font-mono mt-0.5">
-            Real-time review states across connected repositories
+            {pagination.total} matching pull request{pagination.total === 1 ? '' : 's'} across connected repositories
           </p>
         </div>
 
         <button
           onClick={fetchPrs}
-          className="text-xs px-2.5 py-1.5 rounded border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark-subtle hover:bg-surface-light-subtle dark:hover:bg-surface-dark-muted font-medium transition-colors text-ink-light dark:text-ink-dark flex items-center gap-1.5 self-start sm:self-auto"
+          disabled={isLoading}
+          className="text-xs px-2.5 py-1.5 rounded border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark-subtle hover:bg-surface-light-subtle dark:hover:bg-surface-dark-muted font-medium transition-colors text-ink-light dark:text-ink-dark flex items-center gap-1.5 self-start sm:self-auto disabled:opacity-60"
         >
-          <RefreshCw className="w-3.5 h-3.5 text-ochre-500" />
-          <span>Sync</span>
+          <RefreshCw className={`w-3.5 h-3.5 text-ochre-500 ${isLoading ? 'animate-spin' : ''}`} />
+          <span>Refresh</span>
         </button>
       </div>
 
+      {error && (
+        <div className="p-3 rounded text-xs border bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-400">
+          {error}
+        </div>
+      )}
+
       {/* Filter and Search Bar */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-        {/* State Tabs */}
         <div className="inline-flex rounded border border-border-light dark:border-border-dark p-0.5 bg-surface-light dark:bg-surface-dark-subtle text-xs">
           {(['all', 'open', 'stale', 'merged', 'closed'] as const).map((tab) => (
             <button
               key={tab}
-              onClick={() => setFilterState(tab)}
+              onClick={() => handleTabChange(tab)}
               className={`px-3 py-1 font-medium rounded capitalize transition-colors ${
                 filterState === tab
                   ? 'bg-ochre-500/10 text-ochre-600 dark:text-ochre-400'
@@ -88,13 +130,12 @@ export const PullRequestsPage: React.FC = () => {
           ))}
         </div>
 
-        {/* Search Input */}
         <div className="relative min-w-[240px]">
           <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-ink-light-subtle dark:text-ink-dark-subtle" />
           <input
             type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
             placeholder="Filter by title, author, #..."
             className="w-full text-xs pl-8 pr-3 py-1.5 rounded border border-border-light dark:border-border-dark bg-surface-light dark:bg-surface-dark-subtle text-ink-light dark:text-ink-dark placeholder:text-ink-light-subtle dark:placeholder:text-ink-dark-subtle focus:outline-none focus:border-ochre-500"
           />
@@ -102,7 +143,34 @@ export const PullRequestsPage: React.FC = () => {
       </div>
 
       {/* Table */}
-      <PrTable prs={filteredPrs} isLoading={isLoading} />
+      <PrTable prs={prs} isLoading={isLoading} />
+
+      {/* Pagination */}
+      {pagination.totalPages > 1 && (
+        <div className="flex items-center justify-between text-xs font-mono text-ink-light-muted dark:text-ink-dark-muted">
+          <span>
+            Page {pagination.page} of {pagination.totalPages} ({pagination.total} total)
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={pagination.page <= 1 || isLoading}
+              className="px-2.5 py-1 rounded border border-border-light dark:border-border-dark hover:bg-surface-light-subtle dark:hover:bg-surface-dark-muted disabled:opacity-40 inline-flex items-center gap-1"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              Prev
+            </button>
+            <button
+              onClick={() => setPage((p) => Math.min(pagination.totalPages, p + 1))}
+              disabled={pagination.page >= pagination.totalPages || isLoading}
+              className="px-2.5 py-1 rounded border border-border-light dark:border-border-dark hover:bg-surface-light-subtle dark:hover:bg-surface-dark-muted disabled:opacity-40 inline-flex items-center gap-1"
+            >
+              Next
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

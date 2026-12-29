@@ -1,9 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
+import { Types } from 'mongoose';
+import { OrgRole, CreateOrgSchema, UpdateOrgSettingsSchema } from '@reviewrelay/shared';
 import { Organization } from '../models/Organization';
 import { Membership } from '../models/Membership';
-import { User } from '../models/User';
-import { OrgRole, CreateOrgSchema, UpdateOrgSettingsSchema } from '@reviewrelay/shared';
-import { Types } from 'mongoose';
 
 export class OrganizationController {
   public static async listMyOrganizations(
@@ -47,6 +46,7 @@ export class OrganizationController {
         name: parsed.name,
         ownerId: new Types.ObjectId(userId),
         staleThresholdHours: parsed.staleThresholdHours ?? 48,
+        isDefault: false,
       });
 
       await Membership.create({
@@ -74,7 +74,7 @@ export class OrganizationController {
     next: NextFunction
   ): Promise<void> {
     try {
-      const org = await Organization.findById(req.params.id);
+      const org = await Organization.findById(req.organizationId);
       if (!org) {
         res.status(404).json({ error: 'Organization not found' });
         return;
@@ -100,7 +100,7 @@ export class OrganizationController {
   ): Promise<void> {
     try {
       const parsed = UpdateOrgSettingsSchema.parse(req.body);
-      const org = await Organization.findById(req.params.id);
+      const org = await Organization.findById(req.organizationId);
 
       if (!org) {
         res.status(404).json({ error: 'Organization not found' });
@@ -135,7 +135,7 @@ export class OrganizationController {
   ): Promise<void> {
     try {
       const memberships = await Membership.find({
-        organizationId: new Types.ObjectId(req.params.id),
+        organizationId: new Types.ObjectId(req.organizationId),
       }).populate('userId', 'githubUsername displayName avatarUrl');
 
       res.json(

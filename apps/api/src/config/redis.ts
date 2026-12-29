@@ -1,104 +1,302 @@
 import Redis from 'ioredis';
 import { config } from './env';
 
+export interface RedactedRedisMetadata {
+  connected: boolean;
+  protocol: string | null;
+  tlsEnabled: boolean;
+  mode: 'redis' | 'memory-fallback' | 'unavailable';
+}
+
+const LUA_GET_DEL = `
+  local val = redis.call('GET', KEYS[1])
+  if val then
+    redis.call('DEL', KEYS[1])
+  end
+  return val
+`;
+
+const LUA_DEL_IF_MATCH = `
+  if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+  else
+    return 0
+  end
+`;
+
+const LUA_FIXED_WINDOW_INCR = `
+  local count = redis.call('INCR', KEYS[1])
+  if count == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+  end
+  return count
+`;
+
 class RedisManager {
   private client: Redis | null = null;
   private isConnected = false;
-  // Fallback in-memory map for when local Redis is not running
+  private connectPromise: Promise<void> | null = null;
+  // Local dev/test fallback map ONLY when !config.isStrictEnv
   private inMemoryStore = new Map<string, { value: string; expiresAt: number }>();
 
   public getClient(): Redis | null {
     return this.client;
   }
 
-  public async connect(): Promise<void> {
+  public getMetadata(): RedactedRedisMetadata {
+    let protocol: string | null = null;
+    let tlsEnabled = false;
     try {
-      this.client = new Redis(config.redis.url, {
-        maxRetriesPerRequest: 1,
-        retryStrategy: (times) => {
-          if (times > 3) {
-            console.warn('[Redis] Connection failed.');
-            return null; // Stop retrying
-          }
-          return Math.min(times * 100, 1000);
-        },
-        lazyConnect: true,
-      });
-
-      this.client.on('error', () => {
-        this.isConnected = false;
-      });
-      this.client.on('ready', () => {
-        this.isConnected = true;
-      });
-      this.client.on('close', () => {
-        this.isConnected = false;
-      });
-
-      await this.client.connect();
-      this.isConnected = true;
-      console.log('[Redis] Connected successfully.');
+      const parsed = new URL(config.redis.url);
+      protocol = parsed.protocol.replace(/:$/, '');
+      tlsEnabled = parsed.protocol === 'rediss:';
     } catch {
-      this.isConnected = false;
-      if (config.env === 'production') {
-        throw new Error('Redis is required in production; check the configured cache endpoint and credentials');
-      }
-      console.warn('[Redis] Not reachable, enabling local memory fallback store');
+      // Ignore parse failures in redacted metadata
+    }
+
+    const mode: RedactedRedisMetadata['mode'] = this.isConnected
+      ? 'redis'
+      : config.isStrictEnv
+      ? 'unavailable'
+      : 'memory-fallback';
+
+    return {
+      connected: this.isConnected,
+      protocol,
+      tlsEnabled,
+      mode,
+    };
+  }
+
+  private assertStrictAvailable(): void {
+    if (config.isStrictEnv && (!this.isConnected || !this.client)) {
+      throw new Error('Redis is unavailable in a hosted environment');
     }
   }
 
-  public async setNxEx(key: string, value: string, ttlSeconds: number): Promise<boolean> {
-    if (config.env === 'production' && (!this.isConnected || !this.client)) {
-      throw new Error('Redis is unavailable; refusing to use the in-memory fallback in production');
+  private pruneIfExpired(key: string): { value: string; expiresAt: number } | null {
+    const existing = this.inMemoryStore.get(key);
+    if (!existing) return null;
+    if (existing.expiresAt <= Date.now()) {
+      this.inMemoryStore.delete(key);
+      return null;
     }
+    return existing;
+  }
+
+  public async connect(): Promise<void> {
+    if (this.isConnected && this.client) {
+      return;
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+
+    this.connectPromise = (async () => {
+      try {
+        const parsed = new URL(config.redis.url);
+        const useTls = parsed.protocol === 'rediss:';
+
+        if (!this.client) {
+          this.client = new Redis(config.redis.url, {
+            maxRetriesPerRequest: 1,
+            connectTimeout: 5000,
+            commandTimeout: 3000,
+            enableOfflineQueue: !config.isStrictEnv,
+            lazyConnect: true,
+            ...(useTls && {
+              tls: {
+                rejectUnauthorized: true,
+                servername: parsed.hostname,
+              },
+            }),
+            retryStrategy: (times) => {
+              if (times > 3) {
+                return null;
+              }
+              return Math.min(times * 150, 1000);
+            },
+          });
+
+          this.client.on('error', () => {
+            this.isConnected = false;
+          });
+          this.client.on('ready', () => {
+            this.isConnected = true;
+          });
+          this.client.on('close', () => {
+            this.isConnected = false;
+          });
+        }
+
+        if (this.client.status === 'wait' || this.client.status === 'end' || this.client.status === 'close') {
+          await this.client.connect();
+        }
+        await this.client.ping();
+        this.isConnected = true;
+
+        const meta = this.getMetadata();
+        console.log(`[Redis] Connected (protocol=${meta.protocol}, tls=${meta.tlsEnabled}).`);
+      } catch {
+        this.isConnected = false;
+        if (config.isStrictEnv) {
+          throw new Error('Redis connection failed in hosted environment');
+        }
+        console.warn('[Redis] Not reachable; using local-only memory fallback (disabled in hosted environments).');
+      } finally {
+        this.connectPromise = null;
+      }
+    })();
+
+    return this.connectPromise;
+  }
+
+  public async ping(): Promise<boolean> {
+    if (!this.client || !this.isConnected) {
+      return false;
+    }
+    try {
+      const pong = await this.client.ping();
+      return pong === 'PONG';
+    } catch {
+      this.isConnected = false;
+      return false;
+    }
+  }
+
+  public async setEx(key: string, value: string, ttlSeconds: number): Promise<void> {
+    this.assertStrictAvailable();
+    if (this.isConnected && this.client) {
+      try {
+        await this.client.set(key, value, 'EX', ttlSeconds);
+        return;
+      } catch {
+        this.isConnected = false;
+        if (config.isStrictEnv) {
+          throw new Error('Redis setEx failed');
+        }
+      }
+    }
+    this.inMemoryStore.set(key, {
+      value,
+      expiresAt: Date.now() + ttlSeconds * 1000,
+    });
+  }
+
+  public async get(key: string): Promise<string | null> {
+    this.assertStrictAvailable();
+    if (this.isConnected && this.client) {
+      try {
+        return await this.client.get(key);
+      } catch {
+        this.isConnected = false;
+        if (config.isStrictEnv) {
+          throw new Error('Redis get failed');
+        }
+      }
+    }
+    const existing = this.pruneIfExpired(key);
+    return existing ? existing.value : null;
+  }
+
+  public async getDel(key: string): Promise<string | null> {
+    this.assertStrictAvailable();
+    if (this.isConnected && this.client) {
+      try {
+        const result = await this.client.eval(LUA_GET_DEL, 1, key);
+        return typeof result === 'string' ? result : null;
+      } catch {
+        this.isConnected = false;
+        if (config.isStrictEnv) {
+          throw new Error('Redis atomic getDel failed');
+        }
+      }
+    }
+    const existing = this.pruneIfExpired(key);
+    this.inMemoryStore.delete(key);
+    return existing ? existing.value : null;
+  }
+
+  public async setNxEx(key: string, value: string, ttlSeconds: number): Promise<boolean> {
+    this.assertStrictAvailable();
     if (this.isConnected && this.client) {
       try {
         const result = await this.client.set(key, value, 'EX', ttlSeconds, 'NX');
         return result === 'OK';
       } catch {
-        if (config.env === 'production') throw new Error('Redis operation failed in production');
-        console.warn('[Redis] Command error, using fallback');
+        this.isConnected = false;
+        if (config.isStrictEnv) {
+          throw new Error('Redis setNxEx failed');
+        }
       }
     }
 
-    // Fallback store with TTL
-    const now = Date.now();
-    const existing = this.inMemoryStore.get(key);
-    if (existing && existing.expiresAt > now) {
-      return false; // Key exists, not set
+    const existing = this.pruneIfExpired(key);
+    if (existing) {
+      return false;
     }
 
     this.inMemoryStore.set(key, {
       value,
-      expiresAt: now + ttlSeconds * 1000,
+      expiresAt: Date.now() + ttlSeconds * 1000,
     });
-    return true; // Set successfully
+    return true;
+  }
+
+  public async delIfValueMatches(key: string, expectedValue: string): Promise<boolean> {
+    this.assertStrictAvailable();
+    if (this.isConnected && this.client) {
+      try {
+        const deleted = await this.client.eval(LUA_DEL_IF_MATCH, 1, key, expectedValue);
+        return Number(deleted) === 1;
+      } catch {
+        this.isConnected = false;
+        if (config.isStrictEnv) {
+          throw new Error('Redis conditional delete failed');
+        }
+      }
+    }
+    const existing = this.pruneIfExpired(key);
+    if (existing && existing.value === expectedValue) {
+      this.inMemoryStore.delete(key);
+      return true;
+    }
+    return false;
+  }
+
+  public async del(key: string): Promise<void> {
+    this.assertStrictAvailable();
+    if (this.isConnected && this.client) {
+      try {
+        await this.client.del(key);
+        return;
+      } catch {
+        this.isConnected = false;
+        if (config.isStrictEnv) {
+          throw new Error('Redis del failed');
+        }
+      }
+    }
+    this.inMemoryStore.delete(key);
   }
 
   public async incrWithExpiry(key: string, ttlSeconds: number): Promise<number> {
-    if (config.env === 'production' && (!this.isConnected || !this.client)) {
-      throw new Error('Redis is unavailable; refusing to use the in-memory fallback in production');
-    }
+    this.assertStrictAvailable();
     if (this.isConnected && this.client) {
       try {
-        const multi = this.client.multi();
-        multi.incr(key);
-        multi.expire(key, ttlSeconds);
-        const results = await multi.exec();
-        if (results && results[0] && !results[0][0]) {
-          return results[0][1] as number;
-        }
+        const result = await this.client.eval(LUA_FIXED_WINDOW_INCR, 1, key, String(ttlSeconds));
+        return Number(result);
       } catch {
-        if (config.env === 'production') throw new Error('Redis operation failed in production');
-        console.warn('[Redis] Rate limiter error, using fallback');
+        this.isConnected = false;
+        if (config.isStrictEnv) {
+          throw new Error('Redis rate-limit increment failed');
+        }
       }
     }
 
-    // Memory fallback
-    const now = Date.now();
-    const existing = this.inMemoryStore.get(key);
-    if (!existing || existing.expiresAt <= now) {
-      this.inMemoryStore.set(key, { value: '1', expiresAt: now + ttlSeconds * 1000 });
+    const existing = this.pruneIfExpired(key);
+    if (!existing) {
+      this.inMemoryStore.set(key, { value: '1', expiresAt: Date.now() + ttlSeconds * 1000 });
       return 1;
     }
 
@@ -109,7 +307,14 @@ class RedisManager {
 
   public async disconnect(): Promise<void> {
     if (this.client) {
-      await this.client.quit();
+      try {
+        await this.client.quit();
+      } catch {
+        this.client.disconnect();
+      } finally {
+        this.client = null;
+        this.isConnected = false;
+      }
     }
   }
 }

@@ -6,12 +6,25 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   validate-and-build:
-    name: Lint, Test & Build
+    name: Typecheck, Test & Build
     runs-on: ubuntu-latest
 
     services:
+      mongodb:
+        image: mongo:7.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --eval 'db.adminCommand(\"ping\")' --quiet"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
       redis:
         image: redis:7.2-alpine
         ports:
@@ -21,6 +34,18 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+
+    env:
+      NODE_ENV: test
+      APP_ENV: test
+      MONGODB_URI: mongodb://127.0.0.1:27017/reviewrelay_ci_test
+      REDIS_URL: redis://127.0.0.1:6379
+      CORS_ORIGIN: http://localhost:5173
+      GITHUB_CALLBACK_URL: http://localhost:4000/api/auth/github/callback
+      JWT_ACCESS_SECRET: ci-only-access-secret-value-at-least-32-chars-1
+      JWT_REFRESH_SECRET: ci-only-refresh-secret-value-at-least-32-chars-2
+      GITHUB_TOKEN_ENCRYPTION_KEY: ci-only-encryption-key-value-at-least-32-chars-3
+      GITHUB_REQUIRE_ALLOWLIST: 'false'
 
     steps:
       - name: Checkout repository
@@ -32,11 +57,14 @@ jobs:
           node-version: 20
           cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci || npm install
+      - name: Install dependencies (strict lockfile)
+        run: npm ci
 
       - name: Build shared package
         run: npm run build --workspace=@reviewrelay/shared
+
+      - name: Typecheck shared package
+        run: npm run typecheck --workspace=@reviewrelay/shared
 
       - name: Typecheck backend
         run: npm run typecheck --workspace=@reviewrelay/api
@@ -52,3 +80,6 @@ jobs:
 
       - name: Build Backend Service
         run: npm run build --workspace=@reviewrelay/api
+
+      - name: Report production dependency advisories
+        run: npm audit --omit=dev --audit-level=high || true

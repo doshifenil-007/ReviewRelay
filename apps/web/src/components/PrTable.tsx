@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { StatusBadge } from './StatusBadge';
 import { GitPullRequest, ExternalLink, Clock, AlertCircle } from 'lucide-react';
 import { IPullRequest } from '@reviewrelay/shared';
+import { safeGitHubUrl } from '../lib/urls';
 
 interface PrTableProps {
   prs: any[];
@@ -33,7 +34,7 @@ export const PrTable: React.FC<PrTableProps> = ({ prs, isLoading }) => {
     return (
       <div className="p-12 text-center border border-border-light dark:border-border-dark rounded-md bg-surface-light dark:bg-surface-dark-subtle">
         <GitPullRequest className="w-8 h-8 mx-auto text-ink-light-subtle dark:text-ink-dark-subtle mb-3" />
-        <h3 className="text-sm font-medium text-ink-light dark:text-ink-dark">No open pull requests right now</h3>
+        <h3 className="text-sm font-medium text-ink-light dark:text-ink-dark">No pull requests match this filter</h3>
         <p className="text-xs text-ink-light-muted dark:text-ink-dark-muted mt-1 max-w-sm mx-auto">
           When pull requests are opened in your connected repositories, ReviewRelay tracks their review lifecycle in real-time.
         </p>
@@ -105,11 +106,11 @@ export const PrTable: React.FC<PrTableProps> = ({ prs, isLoading }) => {
                         draft
                       </span>
                     )}
-                    {pr.url && (
+                    {safeGitHubUrl(pr.url) && (
                       <a
-                        href={pr.url}
+                        href={safeGitHubUrl(pr.url)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         title="View on GitHub"
                         className="opacity-0 group-hover:opacity-100 transition-opacity text-ink-light-subtle dark:text-ink-dark-subtle hover:text-ink-light dark:hover:text-ink-dark"
                       >

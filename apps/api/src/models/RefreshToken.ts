@@ -2,6 +2,7 @@ import mongoose, { Schema, Document, Types } from 'mongoose';
 
 export interface IRefreshTokenDocument extends Document {
   userId: Types.ObjectId;
+  familyId: string;
   tokenHash: string;
   expiresAt: Date;
   revokedAt?: Date | null;
@@ -11,6 +12,7 @@ export interface IRefreshTokenDocument extends Document {
 const RefreshTokenSchema = new Schema<IRefreshTokenDocument>(
   {
     userId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    familyId: { type: String, required: true, index: true },
     tokenHash: { type: String, required: true, unique: true, index: true },
     expiresAt: { type: Date, required: true },
     revokedAt: { type: Date, default: null },
